@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.2] - 2026-12-06
+
+### Fixed
+- Synced public overlay package version and changelog metadata with `1.2.x` releases.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v1.2.0`.
+
+## [1.2.1] - 2026-12-06
+
+### Fixed
+- Fail-closed skip coverage (`_staging.py`, `_runner.py`): `Stage.skip()` now classifies skip reasons via an explicit benign allowlist (with optional `exhausted` override) so transient failures like `download_timeout` or `budget_truncated:*` never synthesize `exhausted=True`; all `write_manifest()` call sites in `_runner.py` now forward `requested_artifacts`.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v1.2.0`.
+
 ## [1.2.0] - 2026-12-05
 
 ### Added

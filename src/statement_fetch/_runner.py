@@ -719,6 +719,7 @@ async def run_async_fetch(
             timings_s=session_timings,
             period_start=req.period_start,
             period_end=req.period_end,
+            requested_artifacts=requested_artifacts,
             diagnostics=diag,
         )
         return FetchResult(
@@ -841,6 +842,7 @@ async def run_async_fetch(
                     timings_s=timings,
                     period_start=req.period_start,
                     period_end=req.period_end,
+                    requested_artifacts=requested_artifacts,
                     diagnostics=diag,
                 )
         elif stage.owns_dir:
@@ -867,6 +869,7 @@ async def run_async_fetch(
                     timings_s=timings,
                     period_start=req.period_start,
                     period_end=req.period_end,
+                    requested_artifacts=requested_artifacts,
                     diagnostics=diag,
                 )
         elif stage.owns_dir:

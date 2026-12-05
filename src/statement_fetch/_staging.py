@@ -25,6 +25,31 @@ from ._contracts import (
 
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,180}$")
 _RESERVED_STAGE_NAMES = frozenset({"manifest.json"})
+_EXHAUSTED_SKIP_EXACT = frozenset({
+    "empty",
+    "no-documents",
+    "no-matching-documents",
+    "no-matching-statements",
+    "no-matching-cards",
+    "no-matching-accounts",
+    "no-statement-rows",
+    "no-accounts",
+    "no-movements",
+    "no_credit_cards_found",
+    "no_matching_postbox_documents",
+})
+_EXHAUSTED_SKIP_PREFIXES = (
+    "empty:",
+    "existing:",
+    "filtered_out:",
+    "no-movements:",
+    "no-statement-rows:",
+    "no-matching-statements:",
+    "no_accounts_matched:",
+    "month-not-available:",
+    "quarter-not-available:",
+    "year-tab-missing:",
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -139,6 +164,7 @@ class Stage:
         self._skipped: list[dict[str, str]] = []
         self._errors: list[str] = []
         self._coverage: dict[str, dict[str, Any]] = {}
+        self._unexhausted_skips: dict[str, str] = {}
         self._diagnostics: Any = None
 
     def attach_diagnostics(self, recorder: Any) -> None:
@@ -385,10 +411,17 @@ class Stage:
             return updated
         return None
 
-    def skip(self, artifact_id: str, reason: str) -> None:
+    def skip(self, artifact_id: str, reason: str, *, exhausted: bool | None = None) -> None:
         if self.spec is not None and artifact_id not in self.spec.artifact_map():
             raise ValueError(f"Undeclared artifact_id {artifact_id!r} for provider {self.spec.id!r}")
         self._skipped.append({"artifact": artifact_id, "reason": reason})
+        if exhausted is None:
+            norm = str(reason or "").strip()
+            is_exhausted = norm in _EXHAUSTED_SKIP_EXACT or norm.startswith(_EXHAUSTED_SKIP_PREFIXES)
+        else:
+            is_exhausted = bool(exhausted)
+        if not is_exhausted:
+            self._unexhausted_skips.setdefault(artifact_id, reason)
 
     def error(self, message: str) -> None:
         self._errors.append(message)
@@ -427,6 +460,16 @@ class Stage:
         for art_id in requested_artifacts:
             key = str(art_id).strip()
             if not key or key in self._coverage:
+                continue
+            if not has_errors and key in self._unexhausted_skips:
+                staged_for_key = any(a.artifact_id == key and a.valid for a in self._artifacts)
+                self.record_coverage(
+                    key,
+                    covered_from=(cov_from if staged_for_key else ""),
+                    covered_to=(cov_to if staged_for_key else ""),
+                    exhausted=False,
+                    truncated_reason=self._unexhausted_skips[key],
+                )
                 continue
             self.record_coverage(
                 key,
