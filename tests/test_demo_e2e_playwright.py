@@ -61,8 +61,8 @@ def test_example_bank_real_playwright_against_demo_portal(tmp_path: Path):
             host = api.PlaywrightHost(headless=True, playwright_factory=factory)
             orig_open = host.open
 
-            async def _open_and_click_login(url: str, *, allowed_hosts: tuple[str, ...]):
-                pg = await orig_open(url, allowed_hosts=allowed_hosts)
+            async def _open_and_click_login(target: api.WebTarget):
+                pg = await orig_open(target)
                 await pg.locator('[data-testid="login-button"]').first().click(timeout_ms=5_000)
                 await pg.wait_for_selector('[data-testid="dashboard-ready"]', timeout_ms=5_000)
                 return pg
@@ -215,7 +215,7 @@ def test_playwright_cdp_host_guard_redirects_downloads_and_window_close():
 
     async def _run(factory):
         async with api.PlaywrightHost(headless=True, playwright_factory=factory) as host:
-            pg = await host.open(f"http://127.0.0.1:{good_port}/", allowed_hosts=("127.0.0.1",))
+            pg = await host.open(api.WebTarget(login_url=f"http://127.0.0.1:{good_port}/", allowed_hosts=("127.0.0.1",)))
             # 1. Single-hop 302 -> disallowed
             with pytest.raises(Exception):  # noqa: B017 - Playwright raises driver-specific Error on aborted redirect
                 await pg.goto(f"http://127.0.0.1:{good_port}/redir", timeout_ms=5_000)
@@ -287,7 +287,7 @@ def test_playwright_cdp_host_guard_redirects_downloads_and_window_close():
 
         # 6. Host opened with ("127.0.0.1", "localhost") allows opt-in CORS fetch to localhost, while same_origin_only=True still blocks it
         async with api.PlaywrightHost(headless=True, playwright_factory=factory) as cors_host:
-            pg2 = await cors_host.open(f"http://127.0.0.1:{good_port}/dashboard", allowed_hosts=("127.0.0.1", "localhost"))
+            pg2 = await cors_host.open(api.WebTarget(login_url=f"http://127.0.0.1:{good_port}/dashboard", allowed_hosts=("127.0.0.1", "localhost")))
             with pytest.raises(RuntimeError):
                 await pg2.fetch_bytes(f"http://localhost:{evil_port}/cors-doc.pdf")
             cors_pdf, cors_disp = await pg2.fetch_bytes(
@@ -344,8 +344,8 @@ def test_chrome_profile_host_and_cdp_attach_real_chromium_e2e(tmp_path: Path):
             orig_open = prof_host.open
             observed_webdriver: list[Any] = []
 
-            async def _open_and_login(url: str, *, allowed_hosts: tuple[str, ...]):
-                pg = await orig_open(url, allowed_hosts=allowed_hosts)
+            async def _open_and_login(target: api.WebTarget):
+                pg = await orig_open(target)
                 observed_webdriver.append(await pg.evaluate("() => navigator.webdriver"))
                 await pg.locator('[data-testid="login-button"]').first().click(timeout_ms=5_000)
                 await pg.wait_for_selector('[data-testid="dashboard-ready"]', timeout_ms=5_000)
@@ -369,6 +369,8 @@ def test_chrome_profile_host_and_cdp_attach_real_chromium_e2e(tmp_path: Path):
             # 2. CdpChromeHost attaching to an external Chromium via DevToolsActivePort
             ext_profile = tmp_path / "ext-chrome"
             ext_profile.mkdir()
+            stderr_log = ext_profile / "chromium.stderr.log"
+            stderr_fh = stderr_log.open("wb")
             proc = subprocess.Popen(
                 [
                     exe,
@@ -382,22 +384,30 @@ def test_chrome_profile_host_and_cdp_attach_real_chromium_e2e(tmp_path: Path):
                     "about:blank",
                 ],
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=stderr_fh,
             )
             try:
                 dap = ext_profile / "DevToolsActivePort"
-                for _ in range(120):
+                for _ in range(300):
                     if dap.is_file() and dap.stat().st_size > 0:
                         break
+                    if proc.poll() is not None:
+                        break
                     await asyncio.sleep(0.05)
-                assert dap.is_file(), "External Chromium did not write DevToolsActivePort"
+                if not dap.is_file():
+                    stderr_fh.flush()
+                    tail = stderr_log.read_text(errors="replace")[-500:]
+                    raise AssertionError(
+                        f"External Chromium did not write DevToolsActivePort "
+                        f"(rc={proc.poll()}): {tail}"
+                    )
                 ws_url = _playwright.parse_devtools_active_port(dap)
 
                 cdp_host = api.CdpChromeHost(cdp_url=ws_url, playwright_factory=factory)
                 orig_cdp_open = cdp_host.open
 
-                async def _cdp_open_and_login(url: str, *, allowed_hosts: tuple[str, ...]):
-                    pg = await orig_cdp_open(url, allowed_hosts=allowed_hosts)
+                async def _cdp_open_and_login(target: api.WebTarget):
+                    pg = await orig_cdp_open(target)
                     await pg.show_tab()
                     await pg.locator('[data-testid="login-button"]').first().click(timeout_ms=5_000)
                     await pg.wait_for_selector('[data-testid="dashboard-ready"]', timeout_ms=5_000)
@@ -417,6 +427,7 @@ def test_chrome_profile_host_and_cdp_attach_real_chromium_e2e(tmp_path: Path):
                     proc.wait(timeout=3)
                 if proc.poll() is None:
                     proc.kill()
+                stderr_fh.close()
 
         _run_with_available_browser(_run)
 
@@ -463,7 +474,7 @@ def test_native_page_popup_interstitial_download_captured_and_popup_closed(tmp_p
             headless=True,
             playwright_factory=factory,
         ) as host:
-            pg = await host.open(f"http://127.0.0.1:{port}/", allowed_hosts=("127.0.0.1",))
+            pg = await host.open(api.WebTarget(login_url=f"http://127.0.0.1:{port}/", allowed_hosts=("127.0.0.1",)))
             saved = await pg.download(api.Click("#pop-wait"), suffixes=(".pdf",), timeout_s=8.0)
             assert saved.is_file() and saved.read_bytes() == demo.DEMO_PDF
             assert host._ctx is not None

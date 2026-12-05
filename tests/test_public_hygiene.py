@@ -30,6 +30,7 @@ PUBLIC_PYTHON_FILES = [
 ]
 
 PRIVATE_MODULES = frozenset({
+    "_agent_device",
     "_private",
     "_private_cli",
     "_script_page",

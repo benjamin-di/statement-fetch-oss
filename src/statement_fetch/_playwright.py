@@ -23,9 +23,11 @@ from ._contracts import (
     DownloadTrigger,
     Evaluate,
     FrameLocator,
+    HostBusyError,
     Keyboard,
     Locator,
     Page,
+    WebTarget,
     WindowClosedError,
 )
 from ._runner import allowed_document, fetch_same_origin_bytes
@@ -516,6 +518,7 @@ class PlaywrightHost:
     """Default local browser host using Playwright/Chromium with a `0700` download dir and CDP host confinement."""
 
     name = "playwright"
+    target_kind = "web"
 
     def __init__(
         self,
@@ -555,9 +558,13 @@ class PlaywrightHost:
             "Install with: pip install playwright && playwright install chromium"
         )
 
-    async def open(self, url: str, *, allowed_hosts: tuple[str, ...]) -> Page:
+    async def open(self, target: WebTarget) -> Page:
+        if not isinstance(target, WebTarget):
+            raise ValueError(f"PlaywrightHost requires WebTarget, got {target!r}")
         if self._browser is not None or self._ctx is not None or self._pw_cm is not None:
             raise RuntimeError("PlaywrightHost is already open; call close() before reopening.")
+        url = target.login_url
+        allowed_hosts = target.allowed_hosts
         factory = self._resolve_factory()
         self._dl_dir = Path(tempfile.mkdtemp(prefix="sf-pw-dl-"))
         os.chmod(self._dl_dir, 0o700)
@@ -863,6 +870,7 @@ class ChromeProfileHost:
     """System Chrome host with a dedicated `0o700` persistent (or ephemeral) profile and full context confinement."""
 
     name = "chrome"
+    target_kind = "web"
 
     def __init__(
         self,
@@ -892,9 +900,13 @@ class ChromeProfileHost:
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         await self.close()
 
-    async def open(self, url: str, *, allowed_hosts: tuple[str, ...]) -> Page:
+    async def open(self, target: WebTarget) -> Page:
+        if not isinstance(target, WebTarget):
+            raise ValueError(f"ChromeProfileHost requires WebTarget, got {target!r}")
         if self._ctx is not None or self._pw_cm is not None:
             raise RuntimeError("ChromeProfileHost is already open; call close() before reopening.")
+        url = target.login_url
+        allowed_hosts = target.allowed_hosts
         factory = _resolve_playwright_factory(self._factory)
         self._dl_dir = Path(tempfile.mkdtemp(prefix="sf-pw-dl-"))
         os.chmod(self._dl_dir, 0o700)
@@ -934,7 +946,7 @@ class ChromeProfileHost:
             except Exception as exc:
                 msg = str(exc)
                 if any(tok in msg for tok in ("ProcessSingleton", "SingletonLock", "profile directory is already in use")):
-                    raise RuntimeError(
+                    raise HostBusyError(
                         f"Chrome profile {active_profile} is already open in another browser window. "
                         "Close that window or pass --host-opt ephemeral=true."
                     ) from exc
@@ -985,7 +997,7 @@ class ChromeProfileHost:
             except Exception as exc:
                 msg = str(exc)
                 if any(tok in msg for tok in ("ProcessSingleton", "SingletonLock", "profile directory is already in use")):
-                    raise RuntimeError(
+                    raise HostBusyError(
                         f"Chrome profile {active_profile} is already open in another browser window. Close it first."
                     ) from exc
                 raise
@@ -1037,6 +1049,7 @@ class CdpChromeHost:
     """
 
     name = "chrome-attach"
+    target_kind = "web"
 
     def __init__(
         self,
@@ -1095,9 +1108,13 @@ class CdpChromeHost:
         finally:
             await self._set_download_behavior("default")
 
-    async def open(self, url: str, *, allowed_hosts: tuple[str, ...]) -> Page:
+    async def open(self, target: WebTarget) -> Page:
+        if not isinstance(target, WebTarget):
+            raise ValueError(f"CdpChromeHost requires WebTarget, got {target!r}")
         if self._browser is not None or self._pw_cm is not None:
             raise RuntimeError("CdpChromeHost is already open; call close() before reopening.")
+        url = target.login_url
+        allowed_hosts = target.allowed_hosts
         endpoint = self._resolve_endpoint()
         factory = _resolve_playwright_factory(self._factory)
         self._dl_dir = Path(tempfile.mkdtemp(prefix="sf-pw-dl-"))
@@ -1218,6 +1235,7 @@ class PlaywrightHostPlugin:
     """Built-in `statement_fetch.hosts` plugin for isolated ephemeral Playwright Chromium."""
 
     id = "playwright"
+    target_kind = "web"
     _ALLOWED_KEYS = frozenset({"headless", "channel"})
 
     def validate_config(self, config: Mapping[str, str] | None = None) -> None:
@@ -1261,6 +1279,7 @@ class ChromeHostPlugin:
     """Built-in `statement_fetch.hosts` plugin for installed Chrome with a dedicated persistent profile."""
 
     id = "chrome"
+    target_kind = "web"
     _ALLOWED_KEYS = frozenset({"channel", "profile", "ephemeral", "headless", "executable_path"})
 
     def validate_config(self, config: Mapping[str, str] | None = None) -> None:
@@ -1325,6 +1344,7 @@ class CdpChromeHostPlugin:
     """Built-in `statement_fetch.hosts` plugin attaching to an already-running Chrome via CDP."""
 
     id = "chrome-attach"
+    target_kind = "web"
     _ALLOWED_KEYS = frozenset({"cdp_url"})
 
     def validate_config(self, config: Mapping[str, str] | None = None) -> None:

@@ -1,10 +1,10 @@
 # statement-fetch
 
-Zero-LLM async fetcher, structural validator, and pluggable sink runner for statements, invoices, and documents from authenticated web portals.
+Zero-LLM async fetcher, structural validator, and pluggable sink runner for statements, invoices, and documents from authenticated portals and apps.
 
 ## What It's For
 
-Any web portal behind human login/2FA that periodically issues PDFs, CSVs, JSONs, or ZIP archives can be automated as a small deterministic provider plugin — without ever handing credentials or live portal sessions to an LLM:
+Any authenticated web portal or app behind human login/2FA that periodically issues PDFs, CSVs, JSONs, or ZIP archives can be automated as a small deterministic provider plugin — without ever handing credentials or live sessions to an LLM:
 
 - **Banking, cards & brokerage:** monthly statements, transaction CSVs, trade confirmations, custody and tax reports.
 - **Private funds & wealth portals:** quarterly partner reports, capital calls, distributions, K-1s, and audit letters.
@@ -16,10 +16,10 @@ Any web portal behind human login/2FA that periodically issues PDFs, CSVs, JSONs
 
 ## Security Model ("Zero-LLM-in-Portal")
 
-1. **Human sign-in:** A real Chromium browser opens the portal's login URL. The human completes authentication and 2FA; no credentials or LLM tokens touch the live session.
-2. **Host confinement:** Top-level navigations, HTTP 3xx redirects (single/multi-hop and POST), `target="_blank"` popups, and in-page `fetch_bytes()` calls are confined to the provider's declared `allowed_hosts` via Chromium CDP `Fetch.enable` and context routing.
+1. **Human sign-in:** A real session host (built-in Chromium/Chrome for web, or a third-party mobile/custom host plugin) opens the target. The human completes authentication and 2FA; no credentials or LLM tokens touch the live session.
+2. **Per-host confinement:** Each host enforces and documents its own confinement boundary. Built-in `playwright` and `chrome` hosts confine top-level navigations, HTTP 3xx redirects (single/multi-hop and POST), `target="_blank"` popups, and in-page `fetch_bytes()` calls to the provider's declared `WebTarget.allowed_hosts` via Chromium CDP `Fetch.enable` and context routing (`chrome-attach` enforces tab-scoped CDP confinement). Custom/mobile host plugins define and enforce their own target confinement.
 3. **Deterministic fetch & atomic staging:** After `is_logged_in()` succeeds, deterministic provider code downloads documents into a per-run `0o700` staging directory, validates every artifact using its declared validator (defaulting to non-empty; built-in validators cover PDF, CSV, JSON, and bounded ZIP), writes `0o600` artifacts with SHA-256 digests, and produces a portable `manifest.json`.
-4. **Guaranteed logoff & pluggable sinks:** `logoff()` and browser teardown run in `finally:` even on error or Ctrl-C. Sinks (`statement_fetch.sinks`) verify every manifest entry and SHA-256 before delivering.
+4. **Guaranteed logoff & pluggable sinks:** `logoff()` and host teardown run in `finally:` even on error or Ctrl-C. Sinks (`statement_fetch.sinks`) verify every manifest entry and SHA-256 before delivering.
 
 ## Installation
 
@@ -83,9 +83,11 @@ statement-fetch fetch example-bank --host chrome --opt base_url=http://127.0.0.1
 statement-fetch fetch example-bank --host chrome-attach --opt base_url=http://127.0.0.1:8765
 ```
 
-## Plugin API (`API_VERSION = 1`)
+## Plugin API (`API_VERSION = 2`)
 
-Third-party providers, sinks, and browser hosts import from `statement_fetch.api` (or top-level `statement_fetch`) and register via Python entry points:
+`statement-fetch` core is zero-dependency and **target-agnostic**: providers declare any `Target` implementing the open `Target` protocol (`kind`, `display_label`, `to_dict()`), and session hosts declare `target_kind` and register via `statement_fetch.hosts`. Built-in web providers use `WebTarget` + `Page` (with `--host auto` selecting `playwright`); third-party Android, iOS, desktop, or API ecosystems plug in cleanly as separate packages with zero changes to core.
+
+Third-party providers, sinks, and session hosts import from `statement_fetch.api` (or top-level `statement_fetch`) and register via Python entry points:
 
 ```toml
 [project.entry-points."statement_fetch.providers"]
@@ -101,12 +103,12 @@ my-host = "my_pkg.host:MyHostPlugin"
 - Reference provider: `src/statement_fetch/providers/example_bank.py`
 - Reference sink: `src/statement_fetch/sinks/directory.py`
 - Built-in hosts: `PlaywrightHostPlugin`, `ChromeHostPlugin`, `CdpChromeHostPlugin` in `statement_fetch.api`
-- Versioning: the entry-point group names (`statement_fetch.providers`, `statement_fetch.sinks`, `statement_fetch.hosts`) define the `API_VERSION = 1` compatibility boundary.
+- Versioning: the entry-point group names (`statement_fetch.providers`, `statement_fetch.sinks`, `statement_fetch.hosts`) and `statement_fetch.api` define the `API_VERSION = 2` compatibility boundary.
 
 ## CLI Exit Codes & Manifest Schema
 
-- **Exit codes:** `0` (`EXIT_OK`, ok/empty), `1` (`EXIT_ERROR`), `2` (`EXIT_USAGE`), `3` (`EXIT_LOGIN_TIMEOUT`), `4` (`EXIT_PARTIAL`), `130` (interrupted / Ctrl-C).
-- **`manifest.json` (`schema_version = 1`):** `schema_version`, `api_version`, `tool_version`, `created_at`, `provider`, `period_start`, `period_end`, `artifacts[]` (`artifact_id`, `name`, `path` relative to manifest dir, `sha256`, `bytes`, `provider`, `kind`, `period`, `valid`, optional `currency`/`error`/`observed_start`/`observed_end`/`meta`), `skipped[]`, `errors[]`, `timings_s`.
+- **Exit codes:** `0` (`EXIT_OK`, ok/empty), `1` (`EXIT_ERROR`, including `host_busy`/`window_closed`), `2` (`EXIT_USAGE`), `3` (`EXIT_LOGIN_TIMEOUT`), `4` (`EXIT_PARTIAL`), `130` (interrupted / Ctrl-C).
+- **`manifest.json` (`schema_version = 1`):** `schema_version`, `api_version`, `tool_version`, `created_at`, `provider`, `period_start`, `period_end`, `artifacts[]` (`artifact_id`, `name`, `path` relative to manifest dir, `sha256`, `bytes`, `provider`, `kind`, `period`, `valid`, optional `currency`/`error`/`observed_start`/`observed_end`/`meta`), `skipped[]`, `errors[]`, `coverage`, `timings_s`.
 
 ## Development Checks
 

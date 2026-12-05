@@ -25,6 +25,7 @@ from ..api import (
     Page,
     ProviderSpec,
     Stage,
+    WebTarget,
     validate_csv,
     validate_pdf,
 )
@@ -57,8 +58,10 @@ class ExampleBankProvider:
         self.spec = ProviderSpec(
             id="example-bank",
             display_name="Example Bank (Template)",
-            login_url=f"{self.base_url}/login",
-            allowed_hosts=(_host_of(self.base_url),),
+            target=WebTarget(
+                login_url=f"{self.base_url}/login",
+                allowed_hosts=(_host_of(self.base_url),),
+            ),
             artifacts=(
                 ArtifactSpec(id="csv", default=True, description="Monthly transactions CSV", validator=validate_csv),
                 ArtifactSpec(id="pdf", default=True, description="Monthly statement PDF", validator=validate_pdf),
@@ -70,11 +73,12 @@ class ExampleBankProvider:
             supports_accounts=False,
         )
 
-    def resolve_target(self, req: FetchRequest | AccountsRequest) -> tuple[str, tuple[str, ...]]:
+    def resolve_target(self, req: FetchRequest | AccountsRequest) -> WebTarget:
         raw = str(req.options.get("base_url") or "").strip().rstrip("/")
         if raw:
-            return f"{raw}/login", (_host_of(raw, loopback_only=True),)
-        return self.spec.login_url, self.spec.allowed_hosts
+            return WebTarget(login_url=f"{raw}/login", allowed_hosts=(_host_of(raw, loopback_only=True),))
+        assert isinstance(self.spec.target, WebTarget)
+        return self.spec.target
 
     async def is_logged_in(self, page: Page) -> bool:
         cur = await page.url()

@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.0] - 2026-12-05
+
+### Changed
+- **Breaking:** `API_VERSION = 2` replaces `ProviderSpec(login_url=..., allowed_hosts=...)` with `ProviderSpec(target=Target)` (with read-only compatibility properties preserved on `ProviderSpec`). `Provider[TSession]` and `Host[TTarget, TSessionOut]` are now generic so third-party Android, iOS, desktop, or API ecosystems plug in via `statement_fetch.hosts` without changing core.
+
+### Added
+- Target-agnostic `API_VERSION = 2` plugin contract: open `@runtime_checkable` `Target` protocol (`kind`, `display_label`, `to_dict()`), `WebTarget` (reserved for `kind="web"`), optional `ProviderSpec.session_type` (with `@runtime_checkable` `Page`), `SessionClosedError` (parent of `WindowClosedError`), `HostBusyError` (`host_busy` status, also raised when a `ChromeProfileHost` profile is locked), and formal `LoginWaiter` protocol.
+- `--host auto` default host resolution via `PluginRegistry.default_host_for(target_kind)` and dynamic `statement-fetch host-setup <host>` for any registered host plugin implementing `launch_setup()`.
+
+### Fixed
+- `PluginRegistry.default_host_for()` now normalizes `target_kind` casing, skips broken third-party host entry points, and fails closed when multiple non-web hosts register for the same `target_kind`.
+- `statement-fetch providers --json` error rows now preserve `target_kind`/`target` keys, and `doctor` prioritizes error messages on failing checks.
+
+### Upgrade
+- Action required: plugin authors upgrading from `v0.7.1` (`API_VERSION = 1`) must construct `ProviderSpec(..., target=WebTarget(login_url=..., allowed_hosts=...))` and update custom `Host.open(target)` implementations to accept `WebTarget` (or a custom `Target`).
+- Rollback: compatible with `v1.0.0`.
+
 ## [0.7.1] - 2026-12-05
 
 ### Fixed

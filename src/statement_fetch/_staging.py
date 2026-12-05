@@ -183,10 +183,12 @@ class Stage:
             raise FileExistsError(f"Staged artifact already exists (refusing overwrite): {safe_name!r}")
 
         eff_validator = validator
+        content_addressed: bool | None = None
         if self.spec is not None:
             amap = self.spec.artifact_map()
             if artifact_id not in amap:
                 raise ValueError(f"Undeclared artifact_id {artifact_id!r} for provider {self.spec.id!r}")
+            content_addressed = amap[artifact_id].content_addressed
             if eff_validator is None:
                 eff_validator = amap[artifact_id].validator
 
@@ -227,6 +229,8 @@ class Stage:
             observed_start=val.date_from,
             observed_end=val.date_to,
             meta={str(k): str(v) for k, v in (meta or {}).items() if str(v)},
+            content_addressed=content_addressed,
+            rows=val.rows if val.rows is not None else None,
         )
         self._artifacts.append(art)
         if not val.valid:
@@ -256,10 +260,12 @@ class Stage:
         if dest.parent != self.root or not dest.is_file():
             return None
         eff_validator = validator
+        content_addressed: bool | None = None
         if self.spec is not None:
             amap = self.spec.artifact_map()
             if artifact_id not in amap:
                 raise ValueError(f"Undeclared artifact_id {artifact_id!r} for provider {self.spec.id!r}")
+            content_addressed = amap[artifact_id].content_addressed
             if eff_validator is None:
                 eff_validator = amap[artifact_id].validator
         size_bytes = dest.stat().st_size
@@ -282,6 +288,8 @@ class Stage:
             observed_start=val.date_from,
             observed_end=val.date_to,
             meta={str(k): str(v) for k, v in (meta or {}).items() if str(v)},
+            content_addressed=content_addressed,
+            rows=val.rows if val.rows is not None else None,
         )
         self._artifacts.append(art)
         return art
@@ -359,6 +367,8 @@ class Stage:
                 observed_start=art.observed_start,
                 observed_end=art.observed_end,
                 meta=merged_meta,
+                content_addressed=art.content_addressed,
+                rows=art.rows,
             )
             self._artifacts[idx] = updated
             return updated

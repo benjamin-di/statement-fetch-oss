@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import inspect
+import logging
 from typing import Any
 
 from ._contracts import (
@@ -14,6 +15,8 @@ from ._contracts import (
     Provider,
     Sink,
 )
+
+log = logging.getLogger("statement-fetch.registry")
 
 
 def _instantiate_plugin(loaded: Any) -> Any:
@@ -40,7 +43,7 @@ class PluginRegistry:
     """Lazy, duplicate-rejecting registry for providers, sinks, and browser hosts."""
 
     def __init__(self) -> None:
-        self._providers: dict[str, Provider] = {}
+        self._providers: dict[str, Provider[Any]] = {}
         self._sinks: dict[str, Sink] = {}
         self._hosts: dict[str, HostPlugin] = {}
         self._provider_eps: dict[str, Any] = {}
@@ -48,7 +51,7 @@ class PluginRegistry:
         self._host_eps: dict[str, Any] = {}
         self._discovered = False
 
-    def register_provider(self, provider: Provider) -> None:
+    def register_provider(self, provider: Provider[Any]) -> None:
         if not isinstance(provider, Provider):
             raise TypeError(f"Object does not implement Provider protocol: {provider!r}")
         pid = provider.spec.id.strip().lower()
@@ -123,7 +126,7 @@ class PluginRegistry:
         self._host_eps = new_host_eps
         self._discovered = True
 
-    def get_provider(self, provider_id: str) -> Provider:
+    def get_provider(self, provider_id: str) -> Provider[Any]:
         self.discover_entry_points()
         key = (provider_id or "").strip().lower()
         if key in self._providers:
@@ -182,3 +185,40 @@ class PluginRegistry:
     def list_host_ids(self) -> list[str]:
         self.discover_entry_points()
         return sorted(set(self._hosts) | set(self._host_eps))
+
+    def default_host_for(self, target_kind: str) -> str:
+        """Return the default registered host ID for `target_kind` (prefers `'playwright'` for `'web'`)."""
+        self.discover_entry_points()
+        kind = (target_kind or "").strip().lower()
+        if not kind:
+            raise ValueError("target_kind must be non-empty.")
+        if kind == "web" and ("playwright" in self._hosts or "playwright" in self._host_eps):
+            try:
+                if (self.get_host("playwright").target_kind or "").strip().lower() == "web":
+                    return "playwright"
+            except Exception as exc:
+                log.warning("Failed to load 'playwright' host plugin during auto-resolution: %s", exc)
+        ordered_ids: list[str] = list(self._hosts.keys())
+        for hid in sorted(self._host_eps):
+            if hid not in self._hosts:
+                ordered_ids.append(hid)
+        matches: list[str] = []
+        for hid in ordered_ids:
+            try:
+                plugin = self.get_host(hid)
+            except Exception as exc:
+                log.warning("Skipping broken host plugin %r during auto-resolution: %s", hid, exc)
+                continue
+            if (plugin.target_kind or "").strip().lower() == kind:
+                matches.append(hid)
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            if kind == "web":
+                return matches[0]
+            raise ValueError(
+                f"Multiple hosts registered for target kind {kind!r}: {', '.join(matches)}. "
+                "Specify --host explicitly."
+            )
+        available = ", ".join(self.list_host_ids())
+        raise ValueError(f"No host registered for target kind {kind!r}. Available hosts: {available or '(none)'}")

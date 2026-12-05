@@ -21,14 +21,17 @@ from ._contracts import (
     FetchRequest,
     FetchResult,
     Host,
+    HostBusyError,
     LoginTimeoutError,
+    LoginWaiter,
     Page,
     Provider,
     ProviderSpec,
+    SessionClosedError,
+    Target,
     TargetResolvingProvider,
-    WindowClosedError,
     allowed_document_url,
-    is_valid_host,
+    validate_target,
 )
 from ._staging import Stage
 
@@ -373,8 +376,8 @@ def _validate_login_timeout(login_timeout_s: float) -> float:
     return val
 
 
-def validate_fetch_request(provider: Provider, req: FetchRequest) -> tuple[str, ...]:
-    """Validate and resolve requested artifacts, period, timeout, options, and account filters before opening a browser."""
+def validate_fetch_request(provider: Provider[Any], req: FetchRequest) -> tuple[str, ...]:
+    """Validate and resolve requested artifacts, period, timeout, options, and account filters before opening a host."""
     spec = provider.spec
     if req.period_start > req.period_end:
         raise ValueError(
@@ -388,40 +391,42 @@ def validate_fetch_request(provider: Provider, req: FetchRequest) -> tuple[str, 
     return resolved
 
 
-def resolve_provider_target(provider: Provider, req: FetchRequest | AccountsRequest) -> tuple[str, tuple[str, ...]]:
-    """Resolve and validate `(login_url, allowed_hosts)` honoring `TargetResolvingProvider.resolve_target` when present."""
+def resolve_provider_target(provider: Provider[Any], req: FetchRequest | AccountsRequest) -> Target:
+    """Resolve and validate the typed `Target` honoring `TargetResolvingProvider.resolve_target` when present."""
     if isinstance(provider, TargetResolvingProvider):
-        login_url, allowed_hosts = provider.resolve_target(req)
+        target = provider.resolve_target(req)
     else:
-        login_url, allowed_hosts = provider.spec.login_url, provider.spec.allowed_hosts
-    hosts = tuple(allowed_hosts)
-    if not hosts:
-        raise ValueError(f"Provider {provider.spec.id!r} resolved empty allowed_hosts.")
-    for h in hosts:
-        if not is_valid_host(h):
-            raise ValueError(f"Provider {provider.spec.id!r} resolved invalid allowed_host: {h!r}")
-    if not login_url or login_url.startswith(("about:", "data:", "blob:")) or not allowed_document_url(login_url, hosts=hosts):
-        raise ValueError(f"Provider {provider.spec.id!r} resolved disallowed login_url {login_url!r} for hosts {hosts!r}")
-    return login_url, hosts
+        target = provider.spec.target
+    return validate_target(target, owner=f"Provider {provider.spec.id!r}")
+
+
+def _validate_host_target_compatibility(provider: Provider[Any], host: Host[Any, Any], target: Target) -> None:
+    host_kind = str(getattr(host, "target_kind", "") or "").strip().lower()
+    target_kind = str(target.kind or "").strip().lower()
+    if host_kind != target_kind:
+        raise ValueError(
+            f"Host {host.name!r} (target_kind={host_kind!r}) cannot open {target_kind!r} target "
+            f"for provider {provider.spec.id!r}."
+        )
 
 
 async def run_authenticated_session(
-    provider: Provider,
-    host: Host,
+    provider: Provider[Any],
+    host: Host[Any, Any],
     *,
-    login_url: str,
-    allowed_hosts: tuple[str, ...],
+    target: Target,
     login_timeout_s: float,
-    action: Callable[[Page, dict[str, float]], Any],
+    action: Callable[[Any, dict[str, float]], Any],
     timings: dict[str, float] | None = None,
     on_stage: Callable[[str], None] | None = None,
     on_live_view: Callable[[str], None] | None = None,
     poll_interval: float = WATCH_EVERY,
 ) -> Any:
-    """Single authenticated browser session lifecycle shared by `fetch` and `accounts`."""
+    """Single authenticated session lifecycle shared by `fetch` and `accounts`."""
+    _validate_host_target_compatibility(provider, host, target)
     valid_timeout = _validate_login_timeout(login_timeout_s)
     timing_buf = timings if timings is not None else {}
-    page: Page | None = None
+    session: Any = None
     logged_in = False
 
     def _emit_stage(name: str) -> None:
@@ -432,8 +437,15 @@ async def run_authenticated_session(
     try:
         _emit_stage("opening")
         t_open = time.monotonic()
-        page = await host.open(login_url, allowed_hosts=allowed_hosts)
+        session = await host.open(target)
         timing_buf["open"] = round(time.monotonic() - t_open, 3)
+
+        expected_session_type = provider.spec.session_type
+        if expected_session_type is not None and not isinstance(session, expected_session_type):
+            raise TypeError(
+                f"Host {host.name!r} returned incompatible session {type(session).__name__} "
+                f"for provider {provider.spec.id!r} (expected {expected_session_type.__name__})."
+            )
 
         lv_url = str(getattr(host, "live_view_url", "") or "").strip()
         if lv_url and on_live_view is not None:
@@ -442,129 +454,34 @@ async def run_authenticated_session(
 
         t_login = time.monotonic()
         deadline = t_login + max(0.5, valid_timeout)
-        handoff_fn = getattr(page, "handoff_login", None)
-        if callable(handoff_fn) and bool(getattr(page, "supports_handoff", False)):
+        if isinstance(session, LoginWaiter):
+            async def _check_logged_in() -> bool:
+                return bool(await provider.is_logged_in(session))
+
+            raw_post_login = getattr(provider, "is_post_login_url", None)
+            post_login_fn = raw_post_login if callable(raw_post_login) else None
             try:
-                if await asyncio.wait_for(provider.is_logged_in(page), timeout=min(15.0, valid_timeout)):
-                    logged_in = True
-            except (asyncio.CancelledError, WindowClosedError):
-                raise
-            except (asyncio.TimeoutError, Exception) as exc:
-                log.debug("initial is_logged_in probe error before handoff: %s", exc)
-
-            if not logged_in:
-                _emit_stage("login_waiting")
-                post_login_url_fn = getattr(provider, "is_post_login_url", None)
-                get_tab_url_fn = getattr(page, "get_tab_url", None)
-                dismiss_handoff_fn = getattr(page, "dismiss_handoff", None)
-                can_passive_watch = callable(post_login_url_fn) and callable(get_tab_url_fn)
-                prompt_msg = (
-                    f"Sign in to {provider.spec.display_name} — will continue automatically (or click Continue)."
-                    if can_passive_watch
-                    else f"Sign in to {provider.spec.display_name}, then click Continue."
+                waited_ok = await session.wait_for_login(
+                    _check_logged_in,
+                    display_name=provider.spec.display_name,
+                    timeout_s=valid_timeout,
+                    poll_interval=poll_interval,
+                    on_waiting=lambda: _emit_stage("login_waiting"),
+                    is_post_login_url=post_login_fn,
                 )
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        timing_buf["login"] = round(time.monotonic() - t_login, 3)
-                        raise LoginTimeoutError(f"Login timed out after {int(valid_timeout)}s")
-
-                    handoff_task = asyncio.create_task(handoff_fn(prompt_msg, timeout_s=remaining))
-                    watch_task: asyncio.Task[bool] | None = None
-                    if callable(post_login_url_fn) and callable(get_tab_url_fn):
-
-                        async def _watch_post_login(
-                            _get_tab_url: Callable[[], Any],
-                            _post_login_url: Callable[[str], bool],
-                        ) -> bool:
-                            seen_match = False
-                            while True:
-                                rem = deadline - time.monotonic()
-                                if rem <= 0:
-                                    return False
-                                await asyncio.sleep(min(max(0.2, poll_interval), 1.0, max(0.05, rem)))
-                                tab_url = await _get_tab_url()
-                                if not tab_url or not _post_login_url(tab_url):
-                                    seen_match = False
-                                    continue
-                                if not seen_match:
-                                    seen_match = True
-                                    await asyncio.sleep(min(0.35, max(0.05, deadline - time.monotonic())))
-                                try:
-                                    if await asyncio.wait_for(
-                                        provider.is_logged_in(page),
-                                        timeout=min(15.0, max(1.0, deadline - time.monotonic())),
-                                    ):
-                                        return True
-                                except (asyncio.CancelledError, WindowClosedError):
-                                    raise
-                                except (asyncio.TimeoutError, Exception) as exc:
-                                    log.debug("passive post-login is_logged_in error: %s", exc)
-
-                        watch_task = asyncio.create_task(_watch_post_login(get_tab_url_fn, post_login_url_fn))
-
-                    try:
-                        if watch_task is not None:
-                            done, _pending = await asyncio.wait(
-                                {handoff_task, watch_task},
-                                return_when=asyncio.FIRST_COMPLETED,
-                            )
-                            if watch_task in done and not watch_task.cancelled():
-                                auto_ok = watch_task.result()
-                                if auto_ok:
-                                    if not handoff_task.done():
-                                        if callable(dismiss_handoff_fn):
-                                            await dismiss_handoff_fn("Signed in — starting download…")
-                                        if not handoff_task.done():
-                                            handoff_task.cancel()
-                                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                                            await handoff_task
-                                    logged_in = True
-                                    break
-                            if not watch_task.done():
-                                watch_task.cancel()
-                            with contextlib.suppress(asyncio.CancelledError, Exception):
-                                await watch_task
-                        outcome = await handoff_task
-                    finally:
-                        if watch_task is not None and not watch_task.done():
-                            watch_task.cancel()
-                            with contextlib.suppress(asyncio.CancelledError, Exception):
-                                await watch_task
-                        if not handoff_task.done():
-                            handoff_task.cancel()
-                            with contextlib.suppress(asyncio.CancelledError, Exception):
-                                await handoff_task
-
-                    if outcome == "closed":
-                        raise WindowClosedError("Browser tab was closed before sign-in completed.")
-                    if outcome == "timeout":
-                        timing_buf["login"] = round(time.monotonic() - t_login, 3)
-                        raise LoginTimeoutError(f"Login timed out after {int(valid_timeout)}s")
-                    if outcome == "cancelled":
-                        raise WindowClosedError("Login handoff was cancelled.")
-                    check_remaining = deadline - time.monotonic()
-                    if check_remaining <= 0:
-                        timing_buf["login"] = round(time.monotonic() - t_login, 3)
-                        raise LoginTimeoutError(f"Login timed out after {int(valid_timeout)}s")
-                    try:
-                        if await asyncio.wait_for(provider.is_logged_in(page), timeout=min(15.0, check_remaining)):
-                            logged_in = True
-                            break
-                    except (asyncio.CancelledError, WindowClosedError):
-                        raise
-                    except (asyncio.TimeoutError, Exception) as exc:
-                        log.debug("post-handoff is_logged_in error: %s", exc)
-                    await asyncio.sleep(0.25)
-            timing_buf["login"] = round(time.monotonic() - t_login, 3)
+            finally:
+                timing_buf["login"] = round(time.monotonic() - t_login, 3)
+            if waited_ok is not True:
+                raise LoginTimeoutError(f"Login timed out after {int(valid_timeout)}s")
+            logged_in = True
         else:
-            show_tab_fn = getattr(page, "show_tab", None)
-            can_auto_focus = callable(show_tab_fn) and bool(getattr(page, "auto_focus", False))
+            show_tab_fn = getattr(session, "show_tab", None)
+            can_auto_focus = callable(show_tab_fn) and bool(getattr(session, "auto_focus", False))
             if can_auto_focus:
                 try:
-                    if await asyncio.wait_for(provider.is_logged_in(page), timeout=min(15.0, valid_timeout)):
+                    if await asyncio.wait_for(provider.is_logged_in(session), timeout=min(15.0, valid_timeout)):
                         logged_in = True
-                except (asyncio.CancelledError, WindowClosedError):
+                except (asyncio.CancelledError, SessionClosedError):
                     raise
                 except (asyncio.TimeoutError, Exception) as exc:
                     log.debug("initial is_logged_in probe error before focus: %s", exc)
@@ -582,10 +499,10 @@ async def run_authenticated_session(
                         suffix = f" (last is_logged_in error: {last_poll_error})" if last_poll_error else ""
                         raise LoginTimeoutError(f"Login timed out after {int(valid_timeout)}s{suffix}")
                     try:
-                        if await asyncio.wait_for(provider.is_logged_in(page), timeout=min(15.0, remaining)):
+                        if await asyncio.wait_for(provider.is_logged_in(session), timeout=min(15.0, remaining)):
                             logged_in = True
                             break
-                    except (asyncio.CancelledError, WindowClosedError):
+                    except (asyncio.CancelledError, SessionClosedError):
                         raise
                     except (asyncio.TimeoutError, Exception) as exc:
                         err_desc = f"{exc.__class__.__name__}: {exc}" if str(exc) else exc.__class__.__name__
@@ -598,13 +515,13 @@ async def run_authenticated_session(
                     await asyncio.sleep(min(poll_interval, max(0.05, deadline - time.monotonic())))
             timing_buf["login"] = round(time.monotonic() - t_login, 3)
 
-        return await action(page, timing_buf)
+        return await action(session, timing_buf)
     finally:
         try:
-            if logged_in and page is not None:
+            if logged_in and session is not None:
                 _emit_stage("logoff")
                 try:
-                    await asyncio.wait_for(provider.logoff(page), timeout=8.0)
+                    await asyncio.wait_for(provider.logoff(session), timeout=8.0)
                 except (asyncio.TimeoutError, Exception) as exc:
                     log.debug("provider logoff ended with %s", exc)
         finally:
@@ -615,8 +532,8 @@ async def run_authenticated_session(
 
 
 async def run_async_accounts(
-    provider: AccountsProvider,
-    host: Host,
+    provider: AccountsProvider[Any],
+    host: Host[Any, Any],
     req: AccountsRequest,
     *,
     on_stage: Callable[[str], None] | None = None,
@@ -632,16 +549,16 @@ async def run_async_accounts(
         login_timeout_s=req.login_timeout_s,
         options=normalized_opts,
     )
-    login_url, allowed_hosts = resolve_provider_target(provider, effective_req)
+    target = resolve_provider_target(provider, effective_req)
+    _validate_host_target_compatibility(provider, host, target)
 
-    async def _action(pg: Page, _timings: dict[str, float]) -> list[AccountInfo]:
-        return await provider.accounts(pg, effective_req)
+    async def _action(sess: Any, _timings: dict[str, float]) -> list[AccountInfo]:
+        return await provider.accounts(sess, effective_req)
 
     return await run_authenticated_session(
         provider,
         host,
-        login_url=login_url,
-        allowed_hosts=allowed_hosts,
+        target=target,
         login_timeout_s=effective_req.login_timeout_s,
         action=_action,
         on_stage=on_stage,
@@ -651,8 +568,8 @@ async def run_async_accounts(
 
 
 async def run_async_fetch(
-    provider: Provider,
-    host: Host,
+    provider: Provider[Any],
+    host: Host[Any, Any],
     req: FetchRequest,
     *,
     stage_dir: Path | None = None,
@@ -675,7 +592,8 @@ async def run_async_fetch(
     )
     t0 = time.monotonic()
     timings: dict[str, float] = {}
-    login_url, allowed_hosts = resolve_provider_target(provider, effective_req)
+    target = resolve_provider_target(provider, effective_req)
+    _validate_host_target_compatibility(provider, host, target)
     try:
         stage = Stage(provider.spec.id, stage_dir=stage_dir, spec=provider.spec)
     except Exception as exc:
@@ -694,10 +612,10 @@ async def run_async_fetch(
             with contextlib.suppress(Exception):
                 on_stage(name)
 
-    async def _action(pg: Page, session_timings: dict[str, float]) -> FetchResult:
+    async def _action(sess: Any, session_timings: dict[str, float]) -> FetchResult:
         _emit_stage("downloading")
         t_dl = time.monotonic()
-        await provider.fetch(pg, effective_req, stage)
+        await provider.fetch(sess, effective_req, stage)
         session_timings["download"] = round(time.monotonic() - t_dl, 3)
 
         _emit_stage("validating")
@@ -746,8 +664,7 @@ async def run_async_fetch(
         return await run_authenticated_session(
             provider,
             host,
-            login_url=login_url,
-            allowed_hosts=allowed_hosts,
+            target=target,
             login_timeout_s=effective_req.login_timeout_s,
             action=_action,
             timings=timings,
@@ -769,7 +686,7 @@ async def run_async_fetch(
             errors=(str(exc) or f"Login timed out after {int(effective_req.login_timeout_s)}s",),
             timings_s=dict(timings),
         )
-    except WindowClosedError as exc:
+    except SessionClosedError as exc:
         timings["total"] = round(time.monotonic() - t0, 3)
         kept_dir = stage.root
         if stage.owns_dir and not stage.artifacts:
@@ -780,7 +697,21 @@ async def run_async_fetch(
             status="window_closed",
             stage_dir=kept_dir,
             manifest_path=None,
-            errors=(str(exc) or "Browser window was closed before fetch completed.",),
+            errors=(str(exc) or "Session was closed before fetch completed.",),
+            timings_s=dict(timings),
+        )
+    except HostBusyError as exc:
+        timings["total"] = round(time.monotonic() - t0, 3)
+        kept_dir = stage.root
+        if stage.owns_dir and not stage.artifacts:
+            shutil.rmtree(stage.root, ignore_errors=True)
+            kept_dir = None
+        return FetchResult(
+            provider=provider.spec.id,
+            status="host_busy",
+            stage_dir=kept_dir,
+            manifest_path=None,
+            errors=(str(exc) or "Target host is busy.",),
             timings_s=dict(timings),
         )
     except asyncio.CancelledError:

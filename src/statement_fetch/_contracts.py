@@ -2,18 +2,19 @@
 from __future__ import annotations
 
 import calendar
+import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, runtime_checkable
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from ._staging import Stage
 
-API_VERSION = 1
+API_VERSION = 2
 MANIFEST_SCHEMA_VERSION = 1
 PROVIDER_ENTRY_POINT_GROUP = "statement_fetch.providers"
 SINK_ENTRY_POINT_GROUP = "statement_fetch.sinks"
@@ -27,6 +28,7 @@ EXIT_PARTIAL = 4
 
 _PROVIDER_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 _ARTIFACT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,62}$")
+_TARGET_KIND_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
 
 
@@ -79,8 +81,12 @@ class DownloadMismatchError(RuntimeError):
     """Raised when a downloaded file does not match the expected suffix or constraints."""
 
 
-class WindowClosedError(RuntimeError):
-    """Raised when the browser window is closed before sign-in completes."""
+class SessionClosedError(RuntimeError):
+    """Raised when the host session terminates or disconnects before the operation completes."""
+
+
+class WindowClosedError(SessionClosedError):
+    """Raised when the browser window or tab is closed before sign-in completes."""
 
 
 class LoginTimeoutError(TimeoutError):
@@ -89,6 +95,93 @@ class LoginTimeoutError(TimeoutError):
 
 class DuplicatePluginError(RuntimeError):
     """Raised when two plugins register the same provider or sink ID."""
+
+
+class HostBusyError(RuntimeError):
+    """Raised when a target host resource (browser profile, device, etc.) is already claimed."""
+
+
+# ---------------------------------------------------------------------------
+# Typed targets
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class Target(Protocol):
+    """Open protocol for any provider session target (web, mobile, desktop, or custom)."""
+
+    @property
+    def kind(self) -> str: ...
+
+    @property
+    def display_label(self) -> str: ...
+
+    def to_dict(self) -> dict[str, Any]: ...
+
+
+def validate_target(target: Any, *, owner: str = "") -> Target:
+    """Strictly validate a `Target` implementation (kind, JSON round-trip, display_label, and web reservation)."""
+    prefix = f"{owner}: " if owner else ""
+    if not isinstance(target, Target):
+        raise ValueError(f"{prefix}target must implement Target protocol, got {target!r}")
+    kind = target.kind
+    if not isinstance(kind, str) or not _TARGET_KIND_RE.fullmatch(kind):
+        raise ValueError(f"{prefix}invalid Target.kind {kind!r}; expected lowercase identifier matching ^[a-z][a-z0-9_-]{{0,31}}$")
+    if kind == "web" and not isinstance(target, WebTarget):
+        raise ValueError(f"{prefix}Target.kind='web' is reserved for WebTarget instances, got {type(target).__name__}")
+    label = target.display_label
+    if not isinstance(label, str) or not label.strip() or not label.isprintable():
+        raise ValueError(f"{prefix}Target.display_label must be a non-empty printable string, got {label!r}")
+    to_dict_fn = getattr(target, "to_dict", None)
+    if not callable(to_dict_fn):
+        raise ValueError(f"{prefix}Target.to_dict must be callable")
+    payload = to_dict_fn()
+    if not isinstance(payload, dict):
+        raise ValueError(f"{prefix}Target.to_dict() must return a dict, got {type(payload).__name__}")
+    if payload.get("kind") != kind:
+        raise ValueError(f"{prefix}Target.to_dict()['kind'] ({payload.get('kind')!r}) must match Target.kind ({kind!r})")
+    try:
+        json.dumps(payload, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{prefix}Target.to_dict() must be strictly JSON-serializable: {exc}") from exc
+    return target
+
+
+@dataclass(frozen=True)
+class WebTarget:
+    """Authenticated web portal target (HTTPS or loopback HTTP)."""
+
+    login_url: str
+    allowed_hosts: tuple[str, ...]
+    kind: Literal["web"] = "web"
+
+    def __post_init__(self) -> None:
+        if self.kind != "web":
+            raise ValueError(f"WebTarget.kind must be 'web', got {self.kind!r}")
+        if not self.allowed_hosts:
+            raise ValueError("WebTarget must declare non-empty allowed_hosts.")
+        for h in self.allowed_hosts:
+            if not is_valid_host(h):
+                raise ValueError(f"WebTarget has invalid allowed_host: {h!r}")
+        if (
+            not self.login_url
+            or self.login_url.startswith(("about:", "data:", "blob:"))
+            or not allowed_document_url(self.login_url, hosts=self.allowed_hosts)
+        ):
+            raise ValueError(
+                f"WebTarget login_url {self.login_url!r} is not an allowed HTTPS/loopback URL on {self.allowed_hosts!r}"
+            )
+
+    @property
+    def display_label(self) -> str:
+        return self.login_url
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "login_url": self.login_url,
+            "allowed_hosts": list(self.allowed_hosts),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +238,7 @@ class Keyboard(Protocol):
     async def type(self, text: str) -> None: ...
 
 
+@runtime_checkable
 class Page(Protocol):
     @property
     def keyboard(self) -> Keyboard: ...
@@ -173,21 +267,44 @@ class Page(Protocol):
 
 
 @runtime_checkable
-class Host(Protocol):
-    name: str
+class LoginWaiter(Protocol):
+    """Optional session protocol for host-driven login handoff or custom polling."""
 
-    async def open(self, url: str, *, allowed_hosts: tuple[str, ...]) -> Page: ...
+    async def wait_for_login(
+        self,
+        check_logged_in: Callable[[], Awaitable[bool]],
+        *,
+        display_name: str,
+        timeout_s: float,
+        poll_interval: float,
+        on_waiting: Callable[[], None],
+        is_post_login_url: Callable[[str], bool] | None = None,
+    ) -> bool: ...
+
+
+TTarget = TypeVar("TTarget", contravariant=True)
+TSessionOut = TypeVar("TSessionOut", covariant=True)
+TSession = TypeVar("TSession", contravariant=True)
+
+
+@runtime_checkable
+class Host(Protocol[TTarget, TSessionOut]):
+    name: str
+    target_kind: str
+
+    async def open(self, target: TTarget) -> TSessionOut: ...
     async def close(self) -> None: ...
 
 
 @runtime_checkable
 class HostPlugin(Protocol):
-    """Pluggable browser host factory registered via `statement_fetch.hosts` entry points."""
+    """Pluggable session host factory registered via `statement_fetch.hosts` entry points."""
 
     id: str
+    target_kind: str
 
     def validate_config(self, config: Mapping[str, str] | None = None) -> None: ...
-    def create(self, config: Mapping[str, str] | None = None) -> Host: ...
+    def create(self, config: Mapping[str, str] | None = None) -> Host[Any, Any]: ...
     def check_health(self, config: Mapping[str, str] | None = None) -> dict[str, Any]: ...
 
 
@@ -271,26 +388,26 @@ class OptionSpec:
 class ProviderSpec:
     id: str
     display_name: str
-    login_url: str
-    allowed_hosts: tuple[str, ...]
+    target: Target
     artifacts: tuple[ArtifactSpec, ...]
     options: tuple[OptionSpec, ...] = ()
     supports_accounts: bool = False
+    session_type: type[Any] | None = None
 
     def __post_init__(self) -> None:
         if not self.id or not _PROVIDER_ID_RE.fullmatch(self.id):
             raise ValueError(f"Invalid provider id: {self.id!r}")
-        if not self.allowed_hosts:
-            raise ValueError(f"Provider {self.id!r} must declare non-empty allowed_hosts.")
-        for h in self.allowed_hosts:
-            if not is_valid_host(h):
-                raise ValueError(f"Provider {self.id!r} has invalid allowed_host: {h!r}")
-        if not self.login_url or self.login_url.startswith(("about:", "data:", "blob:")) or not allowed_document_url(
-            self.login_url, hosts=self.allowed_hosts
-        ):
-            raise ValueError(
-                f"Provider {self.id!r} login_url {self.login_url!r} is not an allowed HTTPS/loopback URL on {self.allowed_hosts!r}"
-            )
+        validate_target(self.target, owner=f"Provider {self.id!r}")
+        if self.session_type is not None:
+            if not isinstance(self.session_type, type):
+                raise ValueError(f"Provider {self.id!r} session_type must be a type or None, got {self.session_type!r}")
+            if getattr(self.session_type, "_is_protocol", False) and not getattr(
+                self.session_type, "_is_runtime_protocol", False
+            ):
+                raise ValueError(
+                    f"Provider {self.id!r} session_type {self.session_type.__name__!r} is a Protocol "
+                    "without @runtime_checkable."
+                )
         if not self.artifacts:
             raise ValueError(f"Provider {self.id!r} must declare at least one ArtifactSpec.")
         seen_arts: set[str] = set()
@@ -306,6 +423,18 @@ class ProviderSpec:
                 raise ValueError(f"Provider {self.id!r} declares duplicate option name: {opt.name!r}")
             seen_opts.add(opt.name)
 
+    @property
+    def target_kind(self) -> str:
+        return self.target.kind
+
+    @property
+    def login_url(self) -> str:
+        return self.target.login_url if isinstance(self.target, WebTarget) else ""
+
+    @property
+    def allowed_hosts(self) -> tuple[str, ...]:
+        return self.target.allowed_hosts if isinstance(self.target, WebTarget) else ()
+
     def default_artifact_ids(self) -> tuple[str, ...]:
         return tuple(a.id for a in self.artifacts if a.default) or tuple(a.id for a in self.artifacts)
 
@@ -314,11 +443,12 @@ class ProviderSpec:
 
     def to_dict(self) -> dict[str, Any]:
         """Return JSON-serializable capability metadata (excluding validator callables)."""
-        return {
+        payload: dict[str, Any] = {
             "id": self.id,
             "display_name": self.display_name,
-            "login_url": self.login_url,
-            "allowed_hosts": list(self.allowed_hosts),
+            "target_kind": self.target.kind,
+            "display_label": self.target.display_label,
+            "target": self.target.to_dict(),
             "artifacts": [
                 {
                     "id": a.id,
@@ -346,6 +476,10 @@ class ProviderSpec:
             ],
             "supports_accounts": bool(self.supports_accounts),
         }
+        if isinstance(self.target, WebTarget):
+            payload["login_url"] = self.target.login_url
+            payload["allowed_hosts"] = list(self.target.allowed_hosts)
+        return payload
 
     def resolve_artifacts(self, requested: tuple[str, ...] | list[str]) -> tuple[str, ...]:
         """Resolve requested artifact tokens (supporting `all`/`*` and `ArtifactSpec.aliases`)."""
@@ -411,6 +545,8 @@ class Artifact:
     observed_start: str = ""
     observed_end: str = ""
     meta: dict[str, str] = field(default_factory=dict)
+    content_addressed: bool | None = None
+    rows: int | None = None
 
     def to_manifest_dict(self) -> dict[str, Any]:
         """Serialize artifact metadata using a portable path relative to `manifest.json`."""
@@ -429,15 +565,22 @@ class Artifact:
             val = getattr(self, key)
             if val:
                 out[key] = val
+        if self.content_addressed is not None:
+            out["content_addressed"] = self.content_addressed
+        if self.rows is not None:
+            out["rows"] = self.rows
         if self.meta:
             out["meta"] = dict(self.meta)
+            rel = self.meta.get("rel")
+            if rel:
+                out["rel"] = rel
         return out
 
 
 @dataclass(frozen=True)
 class FetchResult:
     provider: str
-    status: Literal["ok", "empty", "partial", "login_timeout", "window_closed", "error"]
+    status: Literal["ok", "empty", "partial", "login_timeout", "window_closed", "host_busy", "error"]
     stage_dir: Path | None
     manifest_path: Path | None
     artifacts: tuple[Artifact, ...] = ()
@@ -478,22 +621,25 @@ class SinkResult:
 
 
 @runtime_checkable
-class Provider(Protocol):
+class Provider(Protocol[TSession]):
     spec: ProviderSpec
 
-    async def is_logged_in(self, page: Page) -> bool: ...
-    async def fetch(self, page: Page, req: FetchRequest, stage: Stage) -> None: ...
-    async def logoff(self, page: Page) -> None: ...
+    async def is_logged_in(self, session: TSession) -> bool: ...
+    async def fetch(self, session: TSession, req: FetchRequest, stage: Stage) -> None: ...
+    async def logoff(self, session: TSession) -> None: ...
 
 
 @runtime_checkable
-class AccountsProvider(Provider, Protocol):
-    async def accounts(self, page: Page, req: AccountsRequest) -> list[AccountInfo]: ...
+class AccountsProvider(Provider[TSession], Protocol):
+    async def accounts(self, session: TSession, req: AccountsRequest) -> list[AccountInfo]: ...
 
 
 @runtime_checkable
-class TargetResolvingProvider(Provider, Protocol):
-    def resolve_target(self, req: FetchRequest | AccountsRequest) -> tuple[str, tuple[str, ...]]: ...
+class TargetResolvingProvider(Provider[TSession], Protocol):
+    def resolve_target(self, req: FetchRequest | AccountsRequest) -> Target: ...
+
+
+WebProvider = Provider[Page]
 
 
 @runtime_checkable

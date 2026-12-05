@@ -7,9 +7,10 @@ import json
 import os
 import stat
 import urllib.request
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -128,6 +129,7 @@ class _FakePage:
 
 class _FakeHost:
     name = "fake"
+    target_kind = "web"
 
     def __init__(self, fake_page: _FakePage, *, live_view_url: str = "") -> None:
         self.fake_page = fake_page
@@ -136,9 +138,9 @@ class _FakeHost:
         self.opened_url = ""
         self.opened_hosts: tuple[str, ...] = ()
 
-    async def open(self, url: str, *, allowed_hosts: tuple[str, ...]):
-        self.opened_url = url
-        self.opened_hosts = allowed_hosts
+    async def open(self, target: api.WebTarget):
+        self.opened_url = target.login_url
+        self.opened_hosts = target.allowed_hosts
         return self.fake_page
 
     async def close(self) -> None:
@@ -228,8 +230,10 @@ def test_post_login_timeout_preserves_partial_artifacts_and_timings(tmp_path: Pa
         spec = api.ProviderSpec(
             id="partial-to",
             display_name="Partial Timeout",
-            login_url="https://sample.invalid/login",
-            allowed_hosts=("sample.invalid",),
+            target=api.WebTarget(
+                login_url="https://sample.invalid/login",
+                allowed_hosts=("sample.invalid",),
+            ),
             artifacts=(
                 api.ArtifactSpec(id="csv", validator=api.validate_csv),
                 api.ArtifactSpec(id="pdf", validator=api.validate_pdf),
@@ -355,9 +359,10 @@ def test_cancel_during_download_and_exception_handling(tmp_path: Path):
     # Host open failure returns structured FetchResult(status="error") and cleans empty auto stage
     class _FailingHost:
         name = "failing"
+        target_kind = "web"
         closed = False
 
-        async def open(self, url: str, *, allowed_hosts: tuple[str, ...]):
+        async def open(self, target: api.WebTarget):
             raise RuntimeError("browser launch failed")
 
         async def close(self) -> None:
@@ -404,8 +409,10 @@ def test_stage_hygiene_validators_and_filename_sanitizer(tmp_path: Path):
         spec = api.ProviderSpec(
             id="sample",
             display_name="Sample",
-            login_url="https://sample.invalid/login",
-            allowed_hosts=("sample.invalid",),
+            target=api.WebTarget(
+                login_url="https://sample.invalid/login",
+                allowed_hosts=("sample.invalid",),
+            ),
             artifacts=(
                 api.ArtifactSpec(id="nav-csv", default=True, aliases=("csv", "nav"), validator=api.validate_csv),
                 api.ArtifactSpec(id="monthly", default=False, aliases=("pdf",), validator=api.validate_pdf),
@@ -539,8 +546,10 @@ def test_v1_public_exports_accounts_and_meta_round_trip(tmp_path: Path):
         spec = api.ProviderSpec(
             id="acct-demo",
             display_name="Acct Demo",
-            login_url="https://demo.example-bank.invalid/login",
-            allowed_hosts=("demo.example-bank.invalid",),
+            target=api.WebTarget(
+                login_url="https://demo.example-bank.invalid/login",
+                allowed_hosts=("demo.example-bank.invalid",),
+            ),
             artifacts=(api.ArtifactSpec(id="csv", validator=api.validate_csv),),
             options=(
                 api.OptionSpec(name="base_url", type="str", default=""),
@@ -549,11 +558,12 @@ def test_v1_public_exports_accounts_and_meta_round_trip(tmp_path: Path):
             supports_accounts=True,
         )
 
-        def resolve_target(self, req: api.FetchRequest | api.AccountsRequest) -> tuple[str, tuple[str, ...]]:
+        def resolve_target(self, req: api.FetchRequest | api.AccountsRequest) -> api.WebTarget:
             custom = str(req.options.get("base_url") or "")
             if custom:
-                return f"{custom}/login", ("127.0.0.1",)
-            return self.spec.login_url, self.spec.allowed_hosts
+                return api.WebTarget(login_url=f"{custom}/login", allowed_hosts=("127.0.0.1",))
+            assert isinstance(self.spec.target, api.WebTarget)
+            return self.spec.target
 
         async def is_logged_in(self, pg: api.Page) -> bool:
             events.append("is_logged_in")
@@ -718,8 +728,10 @@ def test_pre_public_v1_audit_regressions(tmp_path: Path, monkeypatch, capsys):
         spec = api.ProviderSpec(
             id="bad-only",
             display_name="Bad Only",
-            login_url="https://sample.invalid/login",
-            allowed_hosts=("sample.invalid",),
+            target=api.WebTarget(
+                login_url="https://sample.invalid/login",
+                allowed_hosts=("sample.invalid",),
+            ),
             artifacts=(api.ArtifactSpec(id="csv", validator=api.validate_csv),),
         )
 
@@ -788,13 +800,18 @@ def test_pre_public_v1_audit_regressions(tmp_path: Path, monkeypatch, capsys):
     art_sfx = st_sfx.add_bytes(SAMPLE_CSV, artifact_id="csv", kind="txns", period="2026-11", filename="x.csv", validator=_suffix_validator)
     assert art_sfx.valid is True and seen_suffixes == [".csv"]
 
-    # 6. ProviderSpec rejects uppercase artifact IDs, scheme-ful hosts, off-allowlist login_url, duplicates
+    # 6. ProviderSpec & WebTarget reject uppercase artifact IDs, scheme-ful hosts, off-allowlist login_url, duplicates
     with pytest.raises(ValueError, match="artifact id"):
-        api.ProviderSpec(id="p", display_name="P", login_url="https://sample.invalid/", allowed_hosts=("sample.invalid",), artifacts=(api.ArtifactSpec(id="CSV"),))
+        api.ProviderSpec(
+            id="p",
+            display_name="P",
+            target=api.WebTarget(login_url="https://sample.invalid/", allowed_hosts=("sample.invalid",)),
+            artifacts=(api.ArtifactSpec(id="CSV"),),
+        )
     with pytest.raises(ValueError, match="allowed_host"):
-        api.ProviderSpec(id="p", display_name="P", login_url="https://sample.invalid/", allowed_hosts=("https://sample.invalid/",), artifacts=(api.ArtifactSpec(id="csv"),))
+        api.WebTarget(login_url="https://sample.invalid/", allowed_hosts=("https://sample.invalid/",))
     with pytest.raises(ValueError, match="login_url"):
-        api.ProviderSpec(id="p", display_name="P", login_url="https://other.example/", allowed_hosts=("sample.invalid",), artifacts=(api.ArtifactSpec(id="csv"),))
+        api.WebTarget(login_url="https://other.example/", allowed_hosts=("sample.invalid",))
 
     # 7. CLI catches bad base_url, --skip-existing without --output-dir, unknown opt on options=(), and invalid bool
     assert cli.main(["fetch", "example-bank", "--opt", "base_url=http://evil.example", "--dry-run", "--json"]) == 2
@@ -805,8 +822,7 @@ def test_pre_public_v1_audit_regressions(tmp_path: Path, monkeypatch, capsys):
     no_opt_spec = api.ProviderSpec(
         id="no-opt",
         display_name="No Opt",
-        login_url="https://sample.invalid/login",
-        allowed_hosts=("sample.invalid",),
+        target=api.WebTarget(login_url="https://sample.invalid/login", allowed_hosts=("sample.invalid",)),
         artifacts=(api.ArtifactSpec(id="csv"),),
     )
     with pytest.raises(ValueError, match="Unknown option"):
@@ -814,8 +830,7 @@ def test_pre_public_v1_audit_regressions(tmp_path: Path, monkeypatch, capsys):
     bool_spec = api.ProviderSpec(
         id="bool-opt",
         display_name="Bool Opt",
-        login_url="https://sample.invalid/login",
-        allowed_hosts=("sample.invalid",),
+        target=api.WebTarget(login_url="https://sample.invalid/login", allowed_hosts=("sample.invalid",)),
         artifacts=(api.ArtifactSpec(id="csv"),),
         options=(api.OptionSpec(name="flag", type="bool", default=False),),
     )
@@ -855,7 +870,7 @@ def test_pre_public_v1_audit_regressions(tmp_path: Path, monkeypatch, capsys):
     ph = _playwright.PlaywrightHost()
     ph._browser = object()
     with pytest.raises(RuntimeError, match="already open"):
-        asyncio.run(ph.open("https://example.invalid/", allowed_hosts=("example.invalid",)))
+        asyncio.run(ph.open(api.WebTarget(login_url="https://example.invalid/", allowed_hosts=("example.invalid",))))
 
     dl_leak_dir = tmp_path / "pw-dl-leak"
     dl_leak_dir.mkdir()
@@ -922,6 +937,7 @@ def test_host_plugin_registry_cdp_validation_and_public_cli_hosts(tmp_path: Path
     # 2. Custom HostPlugin registration + entry-point discovery
     class _CustomHostPlugin:
         id = "custom-host"
+        target_kind = "web"
 
         def validate_config(self, config=None) -> None:
             if config and "bad" in config:
@@ -1010,3 +1026,392 @@ def test_host_plugin_registry_cdp_validation_and_public_cli_hosts(tmp_path: Path
     assert json.loads(capsys.readouterr().out)["status"] == "usage_error"
     assert cli.main(["host-setup", "chrome", "--host-opt", "ephemeral=true", "--json"]) == 1
     assert "ephemeral" in json.loads(capsys.readouterr().out)["error"].lower()
+
+
+# ---------------------------------------------------------------------------
+# API v2: Open Target protocol, session_type, --host auto, LoginWaiter, HostBusyError
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _CustomAppTarget:
+    """Third-party custom Target implementation (e.g. iOS/mobile) outside core."""
+
+    bundle_id: str
+    kind: Literal["ios"] = "ios"
+
+    @property
+    def display_label(self) -> str:
+        return self.bundle_id
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"kind": self.kind, "bundle_id": self.bundle_id}
+
+
+class _FakeCustomSession:
+    def __init__(self, tmp_dir: Path, *, logged_in: bool = True, use_wait_for_login: bool = False, login_succeeds: bool = True) -> None:
+        self._tmp_dir = tmp_dir
+        self.logged_in = logged_in
+        self.login_succeeds = login_succeeds
+        self.taps: list[str] = []
+        self.logged_off = False
+        self.wait_for_login_called = False
+        self.last_display_name = ""
+        if use_wait_for_login:
+            self.wait_for_login = self._wait_for_login
+
+    async def _wait_for_login(
+        self,
+        check_logged_in: Any,
+        *,
+        display_name: str,
+        timeout_s: float,
+        poll_interval: float,
+        on_waiting: Any,
+        is_post_login_url: Any = None,
+    ) -> bool:
+        self.wait_for_login_called = True
+        self.last_display_name = display_name
+        on_waiting()
+        assert await check_logged_in() is False
+        if not self.login_succeeds:
+            return False
+        self.logged_in = True
+        assert await check_logged_in() is True
+        return True
+
+    async def snapshot(self) -> str:
+        return "Dashboard: Balance 1000.00" if self.logged_in else "Enter PIN"
+
+    async def tap(self, selector: str) -> None:
+        self.taps.append(selector)
+        if selector == "Logout":
+            self.logged_off = True
+
+    async def export_pdf(self) -> Path:
+        await self.tap("Export PDF")
+        dest = self._tmp_dir / "custom-statement.pdf"
+        dest.write_bytes(SAMPLE_PDF)
+        return dest
+
+
+class _FakeCustomHost:
+    name = "fake-ios"
+    target_kind = "ios"
+
+    def __init__(self, session: _FakeCustomSession) -> None:
+        self.session = session
+        self.opened_target: _CustomAppTarget | None = None
+        self.closed = False
+
+    async def open(self, target: _CustomAppTarget) -> _FakeCustomSession:
+        self.opened_target = target
+        return self.session
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeCustomHostPlugin:
+    id = "fake-ios"
+    target_kind = "iOS"  # intentionally mixed-case to verify normalization
+
+    def __init__(self, tmp_dir: Path) -> None:
+        self._tmp_dir = tmp_dir
+
+    def validate_config(self, config=None) -> None:
+        pass
+
+    def create(self, config=None) -> _FakeCustomHost:
+        return _FakeCustomHost(_FakeCustomSession(self._tmp_dir))
+
+    def check_health(self, config=None) -> dict[str, Any]:
+        return {"ok": True, "serial": "IOS-SIM-1", "awake": True}
+
+
+class _ExampleCustomProvider:
+    spec = api.ProviderSpec(
+        id="example-ios",
+        display_name="Example iOS Bank",
+        target=_CustomAppTarget(bundle_id="com.example.bank"),
+        artifacts=(
+            api.ArtifactSpec(id="pdf", default=True, description="Monthly statement PDF", validator=api.validate_pdf),
+        ),
+        session_type=_FakeCustomSession,
+    )
+
+    async def is_logged_in(self, session: _FakeCustomSession) -> bool:
+        return "Dashboard" in (await session.snapshot())
+
+    async def fetch(self, session: _FakeCustomSession, req: api.FetchRequest, stage: api.Stage) -> None:
+        dl = await session.export_pdf()
+        stage.add(
+            dl,
+            artifact_id="pdf",
+            kind="statement",
+            period=f"{req.period_end:%Y-%m}",
+            filename=f"example-ios--statement_{req.period_end:%Y-%m}.pdf",
+        )
+
+    async def logoff(self, session: _FakeCustomSession) -> None:
+        await session.tap("Logout")
+
+
+def test_open_target_protocol_validation_auto_resolution_login_waiter_and_host_busy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert api.API_VERSION == 2
+    assert api.MANIFEST_SCHEMA_VERSION == 1
+    assert issubclass(api.WindowClosedError, api.SessionClosedError)
+
+    # 1. Open Target protocol strict validation
+    ct = _CustomAppTarget(bundle_id="com.example.bank")
+    assert isinstance(ct, api.Target)
+    assert ct.kind == "ios"
+    assert ct.display_label == "com.example.bank"
+
+    class _SpoofWebTarget:
+        kind = "web"
+        display_label = "https://evil.example"
+
+        def to_dict(self) -> dict[str, Any]:
+            return {"kind": "web"}
+
+    class _NonJsonTarget:
+        kind = "custom"
+        display_label = "custom-app"
+
+        def to_dict(self) -> dict[str, Any]:
+            return {"kind": "custom", "path": Path("/tmp")}
+
+    class _BadKindTarget:
+        kind = "INVALID KIND!"
+        display_label = "x"
+
+        def to_dict(self) -> dict[str, Any]:
+            return {"kind": "INVALID KIND!"}
+
+    class _MismatchedKindTarget:
+        kind = "ios"
+        display_label = "x"
+
+        def to_dict(self) -> dict[str, Any]:
+            return {"kind": "other"}
+
+    for bad_target in (_SpoofWebTarget(), _NonJsonTarget(), _BadKindTarget(), _MismatchedKindTarget()):
+        with pytest.raises(ValueError):
+            api.ProviderSpec(
+                id="bad-prov",
+                display_name="Bad",
+                target=bad_target,  # type: ignore[arg-type]
+                artifacts=(api.ArtifactSpec(id="pdf"),),
+            )
+
+    custom_prov = _ExampleCustomProvider()
+    assert isinstance(custom_prov, api.Provider)
+    assert custom_prov.spec.target_kind == "ios"
+    assert custom_prov.spec.login_url == ""
+    assert custom_prov.spec.allowed_hosts == ()
+    spec_dict = custom_prov.spec.to_dict()
+    assert spec_dict["target_kind"] == "ios"
+    assert spec_dict["display_label"] == "com.example.bank"
+    assert spec_dict["target"] == {"kind": "ios", "bundle_id": "com.example.bank"}
+    assert "login_url" not in spec_dict and "allowed_hosts" not in spec_dict
+
+    web_dict = ExampleBankProvider().spec.to_dict()
+    assert web_dict["target_kind"] == "web"
+    assert web_dict["display_label"] == web_dict["login_url"]
+    assert web_dict["target"]["login_url"] == web_dict["login_url"]
+    assert web_dict["target"]["allowed_hosts"] == web_dict["allowed_hosts"]
+
+    # 2. host.target_kind != target.kind fails fast with ValueError
+    req = api.FetchRequest(period_start=date(2026, 11, 1), period_end=date(2026, 11, 30), artifacts=("pdf",))
+    web_host = _FakeHost(_FakePage(tmp_path))
+    with pytest.raises(ValueError, match="cannot open 'ios' target"):
+        asyncio.run(api.run_async_fetch(custom_prov, web_host, req, stage_dir=tmp_path / "mismatch-stage"))
+    assert not (tmp_path / "mismatch-stage").exists()
+
+    custom_host_mismatch = _FakeCustomHost(_FakeCustomSession(tmp_path))
+    with pytest.raises(ValueError, match="cannot open 'web' target"):
+        asyncio.run(api.run_async_fetch(ExampleBankProvider(), custom_host_mismatch, req))
+
+    # 3. session_type mismatch fails fast right after host.open()
+    class _WrongSessionHost:
+        name = "wrong-ios"
+        target_kind = "ios"
+
+        async def open(self, target: _CustomAppTarget) -> object:
+            return object()
+
+        async def close(self) -> None:
+            return None
+
+    wrong_res = asyncio.run(api.run_async_fetch(custom_prov, _WrongSessionHost(), req))
+    assert wrong_res.status == "error"
+    assert any("incompatible session" in e for e in wrong_res.errors)
+
+    # 4. --host auto resolution via registry.default_host_for() (case normalization + ambiguity)
+    reg = api.PluginRegistry()
+    reg.register_provider(ExampleBankProvider())
+    reg.register_provider(custom_prov)
+    reg.register_host(api.PlaywrightHostPlugin())
+    reg.register_host(api.ChromeHostPlugin())
+    assert reg.default_host_for("web") == "playwright"
+    with pytest.raises(ValueError, match="No host registered for target kind 'ios'"):
+        reg.default_host_for("ios")
+
+    reg.register_host(_FakeCustomHostPlugin(tmp_path))
+    assert reg.default_host_for("ios") == "fake-ios"
+
+    monkeypatch.setattr(cli, "get_plugin_registry", lambda: reg)
+    assert cli.main(["fetch", "example-ios", "--dry-run", "--json"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["host"] == "fake-ios"
+    assert plan["target_kind"] == "ios"
+    assert plan["target"]["bundle_id"] == "com.example.bank"
+
+    assert cli.main(["fetch", "example-ios", "--dry-run"]) == 0
+    assert "com.example.bank" in capsys.readouterr().out
+
+    assert cli.main(["fetch", "example-ios", "--host", "playwright", "--dry-run", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "usage_error"
+
+    # 5. LoginWaiter protocol (success + False -> LoginTimeoutError) and Manifest v1 staging
+    dl_tmp = tmp_path / "ios-dl"
+    dl_tmp.mkdir()
+    sess = _FakeCustomSession(dl_tmp, logged_in=False, use_wait_for_login=True)
+    assert isinstance(sess, api.LoginWaiter)
+    chost = _FakeCustomHost(sess)
+    stages: list[str] = []
+    stage_dir = tmp_path / "ios-stage"
+    res = asyncio.run(
+        api.run_async_fetch(
+            custom_prov,
+            chost,
+            req,
+            stage_dir=stage_dir,
+            on_stage=stages.append,
+        )
+    )
+    assert res.ok is True
+    assert res.status == "ok"
+    assert sess.wait_for_login_called is True
+    assert sess.last_display_name == "Example iOS Bank"
+    assert sess.taps == ["Export PDF", "Logout"]
+    assert sess.logged_off is True
+    assert chost.closed is True
+    assert chost.opened_target == custom_prov.spec.target
+    assert stages == ["opening", "login_waiting", "downloading", "validating", "logoff"]
+    assert res.manifest_path is not None
+    _, manifest = api.load_manifest(res.manifest_path)
+    assert manifest["schema_version"] == 1
+    assert manifest["api_version"] == 2
+    assert len(manifest["artifacts"]) == 1
+    assert manifest["artifacts"][0]["name"] == "example-ios--statement_2026-11.pdf"
+
+    # LoginWaiter returning False MUST fail with login_timeout (never proceed to fetch)
+    fail_sess = _FakeCustomSession(dl_tmp, logged_in=False, use_wait_for_login=True, login_succeeds=False)
+    fail_res = asyncio.run(api.run_async_fetch(custom_prov, _FakeCustomHost(fail_sess), req))
+    assert fail_res.status == "login_timeout"
+    assert fail_sess.taps == []
+
+    # 6. HostBusyError maps cleanly to FetchResult(status="host_busy") and CLI EXIT_ERROR;
+    # registering a second 'ios' host makes --host auto fail closed with ambiguity error.
+    class _BusyCustomHost:
+        name = "busy-ios"
+        target_kind = "ios"
+
+        async def open(self, target: _CustomAppTarget) -> _FakeCustomSession:
+            raise api.HostBusyError("Device 'SER-1' is already locked by another session.")
+
+        async def close(self) -> None:
+            return None
+
+    class _BusyCustomHostPlugin:
+        id = "busy-ios"
+        target_kind = "ios"
+
+        def validate_config(self, config=None) -> None:
+            pass
+
+        def create(self, config=None) -> _BusyCustomHost:
+            return _BusyCustomHost()
+
+        def check_health(self, config=None) -> dict[str, Any]:
+            return {"ok": False, "error": "busy"}
+
+    busy_res = asyncio.run(api.run_async_fetch(custom_prov, _BusyCustomHost(), req))
+    assert busy_res.ok is False
+    assert busy_res.status == "host_busy"
+    assert busy_res.manifest_path is None
+    assert busy_res.stage_dir is None
+    assert any("already locked" in e for e in busy_res.errors)
+
+    reg.register_host(_BusyCustomHostPlugin())
+    with pytest.raises(ValueError, match="Multiple hosts registered for target kind 'ios'"):
+        reg.default_host_for("ios")
+
+    rc_busy = cli.main(["fetch", "example-ios", "--host", "busy-ios", "--json"])
+    assert rc_busy == api.EXIT_ERROR
+    busy_json = json.loads(capsys.readouterr().out)
+    assert busy_json["status"] == "host_busy"
+    assert busy_json["ok"] is False
+    assert busy_json["exit_code"] == api.EXIT_ERROR
+
+    # 7. session_type=api.Page is runtime-checkable; non-runtime-checkable Protocol is rejected up front
+    from typing import Protocol as _Proto
+
+    class _NonRuntimeProto(_Proto):
+        async def ping(self) -> None: ...
+
+    page_spec = api.ProviderSpec(
+        id="web-typed",
+        display_name="Web Typed",
+        target=api.WebTarget(login_url="https://example-bank.test/login", allowed_hosts=("example-bank.test",)),
+        artifacts=(api.ArtifactSpec(id="pdf"),),
+        session_type=api.Page,
+    )
+    assert page_spec.session_type is api.Page
+    with pytest.raises(ValueError, match="without @runtime_checkable"):
+        api.ProviderSpec(
+            id="bad-proto",
+            display_name="Bad Proto",
+            target=_CustomAppTarget(bundle_id="com.example.bank"),
+            artifacts=(api.ArtifactSpec(id="pdf"),),
+            session_type=_NonRuntimeProto,
+        )
+
+    # 8. host-setup accepts any registered host plugin dynamically (not hardcoded to chrome)
+    class _SetupHost:
+        name = "custom-setup"
+        target_kind = "custom"
+
+        async def open(self, target: Any) -> Any:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+        async def launch_setup(self, *, url: str = "") -> Path:
+            return tmp_path / "custom-profile"
+
+    class _SetupHostPlugin:
+        id = "custom-setup"
+        target_kind = "custom"
+
+        def validate_config(self, config=None) -> None:
+            pass
+
+        def create(self, config=None) -> _SetupHost:
+            return _SetupHost()
+
+        def check_health(self, config=None) -> dict[str, Any]:
+            return {"ok": True}
+
+    reg.register_host(_SetupHostPlugin())
+    assert cli.main(["host-setup", "custom-setup", "--json"]) == 0
+    setup_json = json.loads(capsys.readouterr().out)
+    assert setup_json["ok"] is True
+    assert setup_json["host"] == "custom-setup"

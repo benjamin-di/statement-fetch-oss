@@ -98,12 +98,13 @@ def run_doctor(
     host_id: str = "playwright",
     host_opts: dict[str, str] | None = None,
     json_output: bool = False,
+    registry: api.PluginRegistry | None = None,
 ) -> int:
     checks: dict[str, dict[str, Any]] = {}
     ok = True
     reg: api.PluginRegistry | None = None
     try:
-        reg = get_plugin_registry()
+        reg = registry if registry is not None else get_plugin_registry()
         checks["plugins"] = {
             "ok": True,
             "providers": reg.list_provider_ids(),
@@ -151,7 +152,16 @@ def run_doctor(
     else:
         for name, info in checks.items():
             mark = "OK" if info.get("ok") else "FAIL"
-            detail = info.get("cdp_url") or info.get("executable") or info.get("package") or info.get("error") or "ok"
+            if not info.get("ok"):
+                detail = info.get("error") or info.get("cdp_url") or info.get("executable") or "failed"
+            else:
+                detail = (
+                    info.get("cdp_url")
+                    or info.get("executable")
+                    or info.get("package")
+                    or (f"serial={info['serial']} awake={info.get('awake')}" if info.get("serial") else "")
+                    or "ok"
+                )
             print(f"[{mark}] {name}: {detail}")
     return rc
 
@@ -213,6 +223,8 @@ def run_providers(*, json_output: bool = False) -> int:
             entries.append({
                 "id": pid,
                 "display_name": pid,
+                "target_kind": "",
+                "target": {},
                 "login_url": "",
                 "allowed_hosts": [],
                 "artifacts": [],
@@ -240,7 +252,8 @@ def run_providers(*, json_output: bool = False) -> int:
                 print(f"{e['id']:<14} ERROR: {e['error']}", file=sys.stderr)
             else:
                 arts = ",".join(a["id"] for a in e.get("artifacts", [])) or "-"
-                print(f"{e['id']:<14} artifacts={arts:<15} {e['login_url']}")
+                target_label = e.get("display_label") or e.get("login_url") or ""
+                print(f"{e['id']:<14} artifacts={arts:<15} {target_label}")
     return rc
 
 
@@ -284,10 +297,16 @@ def _run_fetch(args: argparse.Namespace) -> int:
             skip_existing=bool(args.skip_existing),
         )
         resolved_arts = api.validate_fetch_request(provider, req)
-        login_url, allowed_hosts = api.resolve_provider_target(provider, req)
+        target = api.resolve_provider_target(provider, req)
 
-        host_id = (getattr(args, "host", "playwright") or "playwright").strip().lower()
+        raw_host = (getattr(args, "host", "auto") or "auto").strip().lower()
+        host_id = reg.default_host_for(target.kind) if raw_host == "auto" else raw_host
         host_plugin = reg.get_host(host_id)
+        if (host_plugin.target_kind or "").strip().lower() != target.kind:
+            raise ValueError(
+                f"Host {host_plugin.id!r} (target_kind={host_plugin.target_kind!r}) cannot open "
+                f"{target.kind!r} target for provider {spec.id!r}."
+            )
         host_cfg = _parse_host_opts(args)
         host_plugin.validate_config(host_cfg)
 
@@ -315,24 +334,27 @@ def _run_fetch(args: argparse.Namespace) -> int:
             "ok": True,
             "status": "dry_run",
             "exit_code": api.EXIT_OK,
-            "login_url": login_url,
-            "allowed_hosts": list(allowed_hosts),
+            "target_kind": target.kind,
+            "target": target.to_dict(),
             "period_start": start_d.isoformat(),
             "period_end": end_d.isoformat(),
             "artifacts": list(resolved_arts),
             "accounts": list(raw_accts),
             "options": opts,
         }
+        if isinstance(target, api.WebTarget):
+            plan["login_url"] = target.login_url
+            plan["allowed_hosts"] = list(target.allowed_hosts)
         if resolved_sink_obj is not None:
             plan["sink"] = resolved_sink_obj.id
         if args.json_output:
             _emit_json(plan)
         else:
-            print(f"[dry-run] {spec.id} ({spec.display_name}) via --host {host_plugin.id} -> {login_url}")
+            print(f"[dry-run] {spec.id} ({spec.display_name}) via --host {host_plugin.id} -> {target.display_label}")
             print(f"  period={start_d.isoformat()}..{end_d.isoformat()} artifacts={','.join(resolved_arts)}")
         return api.EXIT_OK
 
-    host: api.Host = host_plugin.create(host_cfg)
+    host: api.Host[Any, Any] = host_plugin.create(host_cfg)
     auto_stage = args.output_dir is None
     effective_stage_dir: Path
     if args.output_dir is not None:
@@ -381,7 +403,7 @@ def _run_fetch(args: argparse.Namespace) -> int:
 
     # Clean up empty auto-allocated stage dirs when nothing was staged and no manifest was kept.
     stage_cleaned = False
-    if auto_stage and result.status in ("login_timeout", "window_closed", "error") and not result.artifacts:
+    if auto_stage and result.status in ("login_timeout", "window_closed", "host_busy", "error") and not result.artifacts:
         shutil.rmtree(effective_stage_dir, ignore_errors=True)
         stage_cleaned = not effective_stage_dir.exists()
 
@@ -420,6 +442,7 @@ def _run_fetch(args: argparse.Namespace) -> int:
         "partial": api.EXIT_PARTIAL,
         "login_timeout": api.EXIT_LOGIN_TIMEOUT,
         "window_closed": api.EXIT_ERROR,
+        "host_busy": api.EXIT_ERROR,
         "error": api.EXIT_ERROR,
     }
     rc = sink_rc if sink_rc != api.EXIT_OK else rc_map.get(result.status, api.EXIT_ERROR)
@@ -479,12 +502,18 @@ def _run_accounts(args: argparse.Namespace) -> int:
             login_timeout_s=float(args.login_timeout),
             options=opts,
         )
-        api.resolve_provider_target(provider, req)
-        host_id = (getattr(args, "host", "playwright") or "playwright").strip().lower()
+        target = api.resolve_provider_target(provider, req)
+        raw_host = (getattr(args, "host", "auto") or "auto").strip().lower()
+        host_id = reg.default_host_for(target.kind) if raw_host == "auto" else raw_host
         host_plugin = reg.get_host(host_id)
+        if (host_plugin.target_kind or "").strip().lower() != target.kind:
+            raise ValueError(
+                f"Host {host_plugin.id!r} (target_kind={host_plugin.target_kind!r}) cannot open "
+                f"{target.kind!r} target for provider {provider.spec.id!r}."
+            )
         host_cfg = _parse_host_opts(args)
         host_plugin.validate_config(host_cfg)
-        host: api.Host = host_plugin.create(host_cfg)
+        host: api.Host[Any, Any] = host_plugin.create(host_cfg)
     except ValueError as exc:
         return _emit_error(
             "accounts", str(exc), json_output=args.json_output, exit_code=api.EXIT_USAGE, status="usage_error", extra={"provider": args.provider}
@@ -521,6 +550,15 @@ def _run_accounts(args: argparse.Namespace) -> int:
             json_output=args.json_output,
             exit_code=api.EXIT_LOGIN_TIMEOUT,
             status="login_timeout",
+            extra={"provider": provider.spec.id},
+        )
+    except api.HostBusyError as exc:
+        return _emit_error(
+            "accounts",
+            str(exc),
+            json_output=args.json_output,
+            exit_code=api.EXIT_ERROR,
+            status="host_busy",
             extra={"provider": provider.spec.id},
         )
     except (KeyboardInterrupt, asyncio.CancelledError):
@@ -661,7 +699,7 @@ def _run_upload(args: argparse.Namespace) -> int:
 def build_subcommand_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="statement-fetch",
-        description="Zero-LLM async fetcher, structural validator, and pluggable sink runner for statements, invoices, and documents from authenticated web portals.",
+        description="Zero-LLM async fetcher, structural validator, and pluggable sink runner for statements, invoices, and documents from authenticated portals and apps.",
     )
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -679,14 +717,14 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
         help="Staging directory for verified files (existing files are never overwritten; pass --skip-existing to reuse valid existing files).",
     )
     ft.add_argument("--skip-existing", action="store_true", help="Reuse valid matching files already in --output-dir.")
-    ft.add_argument("--dry-run", action="store_true", help="Validate options and print execution plan without launching a browser.")
+    ft.add_argument("--dry-run", action="store_true", help="Validate options and print execution plan without launching a session host.")
     ft.add_argument("--login-timeout", type=float, default=600.0, help="Seconds to wait for login (default: 600).")
     ft.add_argument("--upload", action="store_true", help="Deliver staged files to the target sink after fetching.")
     ft.add_argument("--dry-run-upload", action="store_true", help="Run sink dry-run after fetching (retains staged files).")
     ft.add_argument("--sink", default="auto", help="Upload sink: auto (dir), dir, or any installed sink id.")
     ft.add_argument("--sink-dir", type=Path, default=None, help="Output directory for --sink dir.")
     ft.add_argument("--sink-opt", action="append", default=[], metavar="KEY=VALUE", help="Sink-specific option (repeatable).")
-    ft.add_argument("--host", default="playwright", help="Browser host: playwright (default), chrome, chrome-attach, or installed host plugin id.")
+    ft.add_argument("--host", default="auto", help="Session host: auto (default), playwright, chrome, chrome-attach, or installed host plugin id.")
     ft.add_argument("--host-opt", action="append", default=[], metavar="KEY=VALUE", help="Host-specific option (repeatable).")
     ft.add_argument("--opt", action="append", default=[], metavar="KEY=VALUE", help="Provider-specific option (repeatable).")
     ft.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout.")
@@ -694,14 +732,14 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
 
     ac = sub.add_parser("accounts", help="Discover and list accounts for an automated provider.")
     ac.add_argument("provider", help="Provider id (see `statement-fetch providers`).")
-    ac.add_argument("--host", default="playwright", help="Browser host: playwright (default), chrome, chrome-attach, or installed host plugin id.")
+    ac.add_argument("--host", default="auto", help="Session host: auto (default), playwright, chrome, chrome-attach, or installed host plugin id.")
     ac.add_argument("--host-opt", action="append", default=[], metavar="KEY=VALUE", help="Host-specific option (repeatable).")
     ac.add_argument("--opt", action="append", default=[], metavar="KEY=VALUE", help="Provider-specific option (repeatable).")
     ac.add_argument("--login-timeout", type=float, default=600.0, help="Seconds to wait for login (default: 600).")
     ac.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout.")
     ac.add_argument("--quiet", action="store_true", help="Suppress human progress messages.")
 
-    pr = sub.add_parser("providers", help="List installed providers, login URLs, and supported artifacts.")
+    pr = sub.add_parser("providers", help="List installed providers, targets, and supported artifacts.")
     pr.add_argument("--json", dest="json_output", action="store_true")
 
     up = sub.add_parser("upload", help="Verify staged manifest(s) and deliver artifacts to a configured sink.")
@@ -713,15 +751,15 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     up.add_argument("--dry-run", action="store_true", help="Run sink dry-run without mutating destination state.")
     up.add_argument("--json", dest="json_output", action="store_true")
 
-    doc = sub.add_parser("doctor", help="Preflight check for plugins and browser host availability.")
-    doc.add_argument("--host", default="playwright", help="Browser host to check: playwright (default), chrome, chrome-attach, or installed host plugin id.")
+    doc = sub.add_parser("doctor", help="Preflight check for plugins and session host availability.")
+    doc.add_argument("--host", default="playwright", help="Session host to check: playwright (default), chrome, chrome-attach, or installed host plugin id.")
     doc.add_argument("--host-opt", action="append", default=[], metavar="KEY=VALUE", help="Host-specific option (repeatable).")
     doc.add_argument("--json", dest="json_output", action="store_true")
 
-    hs = sub.add_parser("host-setup", help="Launch a dedicated Chrome profile unconfined once to install browser extensions.")
-    hs.add_argument("host", nargs="?", default="chrome", choices=("chrome",), help="Host to configure (default: chrome).")
+    hs = sub.add_parser("host-setup", help="Run one-time interactive setup for a session host plugin (e.g. chrome extensions).")
+    hs.add_argument("host", nargs="?", default="chrome", help="Host plugin id to configure (default: chrome).")
     hs.add_argument("--host-opt", action="append", default=[], metavar="KEY=VALUE", help="Host-specific option (e.g. profile=/path, channel=msedge).")
-    hs.add_argument("--url", default="chrome://extensions/", help="Initial URL to open (default: chrome://extensions/).")
+    hs.add_argument("--url", default="chrome://extensions/", help="Initial URL to open when supported by the host (default: chrome://extensions/).")
     hs.add_argument("--json", dest="json_output", action="store_true")
 
     insp = sub.add_parser("inspect", help="Validate and preview local statement files.")
