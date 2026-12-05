@@ -58,9 +58,34 @@ Verify a staged or exported manifest offline:
 uv run statement-fetch upload ./exported/manifest-*.json --local-only --json
 ```
 
+## Browser Hosts (`--host`)
+
+`statement-fetch` supports three built-in browser hosts (all via the optional `[playwright]` extra, with zero browser extensions or background daemons):
+
+| Host | Command | Best for | Confinement |
+|---|---|---|---|
+| `playwright` *(default)* | `--host playwright` | Isolated ephemeral Playwright Chromium | Full browser-context + CDP `Fetch.enable` + popup confinement |
+| `chrome` | `--host chrome` *(optional `--host-opt profile=<dir>`)* | Installed Google Chrome with a dedicated `0o700` persistent profile (keeps password-manager extensions & trusted-device cookies; no `playwright install chromium` needed) | Full browser-context + CDP `Fetch.enable` + popup confinement |
+| `chrome-attach` | `--host chrome-attach` *(optional `--host-opt cdp_url=...`)* | Attaching to your already-open Chrome via `chrome://inspect/#remote-debugging` (auto-discovers `DevToolsActivePort`, never closes Chrome or other tabs) | Tab-scoped CDP `Fetch.enable` (main tab + 3xx redirects + `fetch_bytes`; shares your live Chrome context) |
+
+```bash
+# Check host readiness (does not require bundled Chromium for chrome / chrome-attach)
+statement-fetch doctor --host chrome
+statement-fetch doctor --host chrome-attach
+
+# Optional one-time setup for --host chrome (install password-manager extensions into the dedicated profile, then close Chrome)
+statement-fetch host-setup chrome
+
+# Run with installed Chrome (persistent dedicated profile)
+statement-fetch fetch example-bank --host chrome --opt base_url=http://127.0.0.1:8765
+
+# Attach to your already-running Chrome (enable chrome://inspect/#remote-debugging once)
+statement-fetch fetch example-bank --host chrome-attach --opt base_url=http://127.0.0.1:8765
+```
+
 ## Plugin API (`API_VERSION = 1`)
 
-Third-party providers and sinks import from `statement_fetch.api` (or top-level `statement_fetch`) and register via Python entry points:
+Third-party providers, sinks, and browser hosts import from `statement_fetch.api` (or top-level `statement_fetch`) and register via Python entry points:
 
 ```toml
 [project.entry-points."statement_fetch.providers"]
@@ -68,11 +93,15 @@ my-portal = "my_pkg.provider:MyPortalProvider"
 
 [project.entry-points."statement_fetch.sinks"]
 my-sink = "my_pkg.sink:MySink"
+
+[project.entry-points."statement_fetch.hosts"]
+my-host = "my_pkg.host:MyHostPlugin"
 ```
 
 - Reference provider: `src/statement_fetch/providers/example_bank.py`
 - Reference sink: `src/statement_fetch/sinks/directory.py`
-- Versioning: the entry-point group names (`statement_fetch.providers`, `statement_fetch.sinks`) define the `API_VERSION = 1` compatibility boundary.
+- Built-in hosts: `PlaywrightHostPlugin`, `ChromeHostPlugin`, `CdpChromeHostPlugin` in `statement_fetch.api`
+- Versioning: the entry-point group names (`statement_fetch.providers`, `statement_fetch.sinks`, `statement_fetch.hosts`) define the `API_VERSION = 1` compatibility boundary.
 
 ## CLI Exit Codes & Manifest Schema
 

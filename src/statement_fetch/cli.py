@@ -58,6 +58,9 @@ def get_plugin_registry() -> api.PluginRegistry:
         reg = api.PluginRegistry()
         reg.register_provider(ExampleBankProvider())
         reg.register_sink(DirectorySink())
+        reg.register_host(api.PlaywrightHostPlugin())
+        reg.register_host(api.ChromeHostPlugin())
+        reg.register_host(api.CdpChromeHostPlugin())
         reg.discover_entry_points()
         _PLUGIN_REGISTRY = reg
     return _PLUGIN_REGISTRY
@@ -65,6 +68,16 @@ def get_plugin_registry() -> api.PluginRegistry:
 
 def _parse_opt_pairs(pairs: list[str], spec: api.ProviderSpec) -> dict[str, Any]:
     return api.parse_provider_options(pairs, spec)
+
+
+def _parse_host_opts(args: argparse.Namespace) -> dict[str, str]:
+    cfg: dict[str, str] = {}
+    for raw in getattr(args, "host_opt", ()) or ():
+        if "=" not in raw:
+            raise ValueError(f"Invalid --host-opt {raw!r}; expected KEY=VALUE.")
+        k, v = raw.split("=", 1)
+        cfg[k.strip()] = v
+    return cfg
 
 
 def _parse_sink_opts(args: argparse.Namespace) -> dict[str, str]:
@@ -80,30 +93,56 @@ def _parse_sink_opts(args: argparse.Namespace) -> dict[str, str]:
     return cfg
 
 
-def run_doctor(*, json_output: bool = False) -> int:
+def run_doctor(
+    *,
+    host_id: str = "playwright",
+    host_opts: dict[str, str] | None = None,
+    json_output: bool = False,
+) -> int:
     checks: dict[str, dict[str, Any]] = {}
     ok = True
+    reg: api.PluginRegistry | None = None
     try:
         reg = get_plugin_registry()
         checks["plugins"] = {
             "ok": True,
             "providers": reg.list_provider_ids(),
             "sinks": reg.list_sink_ids(),
+            "hosts": reg.list_host_ids(),
         }
     except Exception as exc:
         checks["plugins"] = {"ok": False, "error": str(exc)}
         ok = False
 
-    pw_check = check_playwright_available()
-    checks["playwright"] = pw_check
-    if not pw_check.get("ok"):
-        ok = False
+    resolved_host = (host_id or "playwright").strip().lower()
+    if reg is not None:
+        try:
+            host_plugin = reg.get_host(resolved_host)
+            if host_plugin.id == "playwright" and not (host_opts or {}):
+                host_check = check_playwright_available()
+            else:
+                host_check = host_plugin.check_health(host_opts or {})
+            checks[host_plugin.id] = host_check
+            if not host_check.get("ok"):
+                ok = False
+        except ValueError as exc:
+            return _emit_error(
+                "doctor",
+                str(exc),
+                json_output=json_output,
+                exit_code=api.EXIT_USAGE,
+                status="usage_error",
+            )
+        except Exception as exc:
+            checks[resolved_host] = {"ok": False, "error": str(exc)}
+            ok = False
 
     rc = api.EXIT_OK if ok else api.EXIT_ERROR
     if json_output:
         _emit_json({
             "schema_version": _CLI_SCHEMA_VERSION,
             "command": "doctor",
+            "host": resolved_host,
             "ok": ok,
             "status": "ok" if ok else "failed",
             "exit_code": rc,
@@ -112,7 +151,7 @@ def run_doctor(*, json_output: bool = False) -> int:
     else:
         for name, info in checks.items():
             mark = "OK" if info.get("ok") else "FAIL"
-            detail = info.get("executable") or info.get("package") or info.get("error") or "ok"
+            detail = info.get("cdp_url") or info.get("executable") or info.get("package") or info.get("error") or "ok"
             print(f"[{mark}] {name}: {detail}")
     return rc
 
@@ -247,6 +286,11 @@ def _run_fetch(args: argparse.Namespace) -> int:
         resolved_arts = api.validate_fetch_request(provider, req)
         login_url, allowed_hosts = api.resolve_provider_target(provider, req)
 
+        host_id = (getattr(args, "host", "playwright") or "playwright").strip().lower()
+        host_plugin = reg.get_host(host_id)
+        host_cfg = _parse_host_opts(args)
+        host_plugin.validate_config(host_cfg)
+
         resolved_sink_obj: api.Sink | None = None
         sink_cfg: dict[str, str] = {}
         if want_upload:
@@ -267,6 +311,7 @@ def _run_fetch(args: argparse.Namespace) -> int:
             "schema_version": _CLI_SCHEMA_VERSION,
             "command": "fetch",
             "provider": spec.id,
+            "host": host_plugin.id,
             "ok": True,
             "status": "dry_run",
             "exit_code": api.EXIT_OK,
@@ -283,11 +328,11 @@ def _run_fetch(args: argparse.Namespace) -> int:
         if args.json_output:
             _emit_json(plan)
         else:
-            print(f"[dry-run] {spec.id} ({spec.display_name}) -> {login_url}")
+            print(f"[dry-run] {spec.id} ({spec.display_name}) via --host {host_plugin.id} -> {login_url}")
             print(f"  period={start_d.isoformat()}..{end_d.isoformat()} artifacts={','.join(resolved_arts)}")
         return api.EXIT_OK
 
-    host: api.Host = api.PlaywrightHost()
+    host: api.Host = host_plugin.create(host_cfg)
     auto_stage = args.output_dir is None
     effective_stage_dir: Path
     if args.output_dir is not None:
@@ -336,7 +381,7 @@ def _run_fetch(args: argparse.Namespace) -> int:
 
     # Clean up empty auto-allocated stage dirs when nothing was staged and no manifest was kept.
     stage_cleaned = False
-    if auto_stage and result.status in ("login_timeout", "error") and not result.artifacts:
+    if auto_stage and result.status in ("login_timeout", "window_closed", "error") and not result.artifacts:
         shutil.rmtree(effective_stage_dir, ignore_errors=True)
         stage_cleaned = not effective_stage_dir.exists()
 
@@ -374,6 +419,7 @@ def _run_fetch(args: argparse.Namespace) -> int:
         "empty": api.EXIT_OK,
         "partial": api.EXIT_PARTIAL,
         "login_timeout": api.EXIT_LOGIN_TIMEOUT,
+        "window_closed": api.EXIT_ERROR,
         "error": api.EXIT_ERROR,
     }
     rc = sink_rc if sink_rc != api.EXIT_OK else rc_map.get(result.status, api.EXIT_ERROR)
@@ -382,6 +428,7 @@ def _run_fetch(args: argparse.Namespace) -> int:
         "schema_version": _CLI_SCHEMA_VERSION,
         "command": "fetch",
         "provider": spec.id,
+        "host": host.name,
         "ok": rc == api.EXIT_OK,
         "status": result.status,
         "exit_code": rc,
@@ -433,7 +480,11 @@ def _run_accounts(args: argparse.Namespace) -> int:
             options=opts,
         )
         api.resolve_provider_target(provider, req)
-        host: api.Host = api.PlaywrightHost()
+        host_id = (getattr(args, "host", "playwright") or "playwright").strip().lower()
+        host_plugin = reg.get_host(host_id)
+        host_cfg = _parse_host_opts(args)
+        host_plugin.validate_config(host_cfg)
+        host: api.Host = host_plugin.create(host_cfg)
     except ValueError as exc:
         return _emit_error(
             "accounts", str(exc), json_output=args.json_output, exit_code=api.EXIT_USAGE, status="usage_error", extra={"provider": args.provider}
@@ -635,12 +686,16 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     ft.add_argument("--sink", default="auto", help="Upload sink: auto (dir), dir, or any installed sink id.")
     ft.add_argument("--sink-dir", type=Path, default=None, help="Output directory for --sink dir.")
     ft.add_argument("--sink-opt", action="append", default=[], metavar="KEY=VALUE", help="Sink-specific option (repeatable).")
+    ft.add_argument("--host", default="playwright", help="Browser host: playwright (default), chrome, chrome-attach, or installed host plugin id.")
+    ft.add_argument("--host-opt", action="append", default=[], metavar="KEY=VALUE", help="Host-specific option (repeatable).")
     ft.add_argument("--opt", action="append", default=[], metavar="KEY=VALUE", help="Provider-specific option (repeatable).")
     ft.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout.")
     ft.add_argument("--quiet", action="store_true", help="Suppress human progress messages.")
 
     ac = sub.add_parser("accounts", help="Discover and list accounts for an automated provider.")
     ac.add_argument("provider", help="Provider id (see `statement-fetch providers`).")
+    ac.add_argument("--host", default="playwright", help="Browser host: playwright (default), chrome, chrome-attach, or installed host plugin id.")
+    ac.add_argument("--host-opt", action="append", default=[], metavar="KEY=VALUE", help="Host-specific option (repeatable).")
     ac.add_argument("--opt", action="append", default=[], metavar="KEY=VALUE", help="Provider-specific option (repeatable).")
     ac.add_argument("--login-timeout", type=float, default=600.0, help="Seconds to wait for login (default: 600).")
     ac.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout.")
@@ -658,8 +713,16 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     up.add_argument("--dry-run", action="store_true", help="Run sink dry-run without mutating destination state.")
     up.add_argument("--json", dest="json_output", action="store_true")
 
-    doc = sub.add_parser("doctor", help="Preflight check for plugins and Playwright availability.")
+    doc = sub.add_parser("doctor", help="Preflight check for plugins and browser host availability.")
+    doc.add_argument("--host", default="playwright", help="Browser host to check: playwright (default), chrome, chrome-attach, or installed host plugin id.")
+    doc.add_argument("--host-opt", action="append", default=[], metavar="KEY=VALUE", help="Host-specific option (repeatable).")
     doc.add_argument("--json", dest="json_output", action="store_true")
+
+    hs = sub.add_parser("host-setup", help="Launch a dedicated Chrome profile unconfined once to install browser extensions.")
+    hs.add_argument("host", nargs="?", default="chrome", choices=("chrome",), help="Host to configure (default: chrome).")
+    hs.add_argument("--host-opt", action="append", default=[], metavar="KEY=VALUE", help="Host-specific option (e.g. profile=/path, channel=msedge).")
+    hs.add_argument("--url", default="chrome://extensions/", help="Initial URL to open (default: chrome://extensions/).")
+    hs.add_argument("--json", dest="json_output", action="store_true")
 
     insp = sub.add_parser("inspect", help="Validate and preview local statement files.")
     insp.add_argument("files", nargs="+", type=Path, metavar="FILE")
@@ -668,11 +731,71 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     return p
 
 
+def run_host_setup(
+    *,
+    host_id: str = "chrome",
+    host_opts: dict[str, str] | None = None,
+    url: str = "chrome://extensions/",
+    json_output: bool = False,
+) -> int:
+    try:
+        reg = get_plugin_registry()
+        plugin = reg.get_host(host_id)
+        cfg = dict(host_opts or {})
+        plugin.validate_config(cfg)
+        host = plugin.create(cfg)
+        launch_fn = getattr(host, "launch_setup", None)
+        if not callable(launch_fn):
+            raise ValueError(f"Host {host_id!r} does not support interactive profile setup.")
+    except ValueError as exc:
+        return _emit_error("host-setup", str(exc), json_output=json_output, exit_code=api.EXIT_USAGE, status="usage_error")
+    except Exception as exc:
+        return _emit_error("host-setup", str(exc), json_output=json_output, exit_code=api.EXIT_ERROR)
+
+    if not json_output:
+        print(
+            "[host-setup] Opening dedicated Chrome profile unconfined — install browser extensions "
+            "and close the browser window when finished.",
+            file=sys.stderr,
+            flush=True,
+        )
+    try:
+        profile_path = asyncio.run(launch_fn(url=url))
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        return _emit_error("host-setup", "Interrupted by user.", json_output=json_output, exit_code=130, status="cancelled")
+    except Exception as exc:
+        return _emit_error("host-setup", str(exc), json_output=json_output, exit_code=api.EXIT_ERROR)
+
+    if json_output:
+        _emit_json({
+            "schema_version": _CLI_SCHEMA_VERSION,
+            "command": "host-setup",
+            "host": host_id,
+            "ok": True,
+            "status": "ok",
+            "exit_code": api.EXIT_OK,
+            "profile": str(profile_path),
+        })
+    else:
+        print(f"[host-setup] Saved profile at {profile_path}")
+    return api.EXIT_OK
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = build_subcommand_parser().parse_args(raw_argv)
     if args.command == "doctor":
-        return run_doctor(json_output=args.json_output)
+        try:
+            host_cfg = _parse_host_opts(args)
+        except ValueError as exc:
+            return _emit_error("doctor", str(exc), json_output=args.json_output, exit_code=api.EXIT_USAGE, status="usage_error")
+        return run_doctor(host_id=args.host, host_opts=host_cfg, json_output=args.json_output)
+    if args.command == "host-setup":
+        try:
+            host_cfg = _parse_host_opts(args)
+        except ValueError as exc:
+            return _emit_error("host-setup", str(exc), json_output=args.json_output, exit_code=api.EXIT_USAGE, status="usage_error")
+        return run_host_setup(host_id=args.host, host_opts=host_cfg, url=args.url, json_output=args.json_output)
     if args.command == "inspect":
         return run_inspect(args.files, json_output=args.json_output)
     if args.command == "providers":

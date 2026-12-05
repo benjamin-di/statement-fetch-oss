@@ -11,6 +11,7 @@ from ._contracts import (
     EXIT_OK,
     EXIT_PARTIAL,
     EXIT_USAGE,
+    HOST_ENTRY_POINT_GROUP,
     MANIFEST_SCHEMA_VERSION,
     PROVIDER_ENTRY_POINT_GROUP,
     SINK_ENTRY_POINT_GROUP,
@@ -29,6 +30,7 @@ from ._contracts import (
     FetchResult,
     FrameLocator,
     Host,
+    HostPlugin,
     Keyboard,
     Locator,
     LoginTimeoutError,
@@ -44,7 +46,14 @@ from ._contracts import (
     WindowClosedError,
     resolve_date_range,
 )
-from ._playwright import PlaywrightHost
+from ._playwright import (
+    CdpChromeHost,
+    CdpChromeHostPlugin,
+    ChromeHostPlugin,
+    ChromeProfileHost,
+    PlaywrightHost,
+    PlaywrightHostPlugin,
+)
 from ._registry import PluginRegistry
 from ._runner import (
     parse_provider_options,
@@ -78,6 +87,7 @@ __all__ = [
     "EXIT_OK",
     "EXIT_PARTIAL",
     "EXIT_USAGE",
+    "HOST_ENTRY_POINT_GROUP",
     "MANIFEST_SCHEMA_VERSION",
     "PROVIDER_ENTRY_POINT_GROUP",
     "SINK_ENTRY_POINT_GROUP",
@@ -86,6 +96,10 @@ __all__ = [
     "AccountsRequest",
     "Artifact",
     "ArtifactSpec",
+    "CdpChromeHost",
+    "CdpChromeHostPlugin",
+    "ChromeHostPlugin",
+    "ChromeProfileHost",
     "Click",
     "DownloadMismatchError",
     "DownloadTimeoutError",
@@ -96,6 +110,7 @@ __all__ = [
     "FetchResult",
     "FrameLocator",
     "Host",
+    "HostPlugin",
     "Keyboard",
     "Locator",
     "LoginTimeoutError",
@@ -103,6 +118,7 @@ __all__ = [
     "OptionSpec",
     "Page",
     "PlaywrightHost",
+    "PlaywrightHostPlugin",
     "PluginRegistry",
     "Provider",
     "ProviderSpec",

@@ -147,11 +147,13 @@ async def fetch_same_origin_bytes(
         if not allowed_document(cleaned, hosts=allowed_hosts):
             raise ValueError(f"Refused credentialed fetch to disallowed URL {cleaned!r} (allowed: {allowed_hosts})")
 
+    chunk_size = 40_000
     allowed_js = json.dumps([h.lower().strip(".") for h in allowed_hosts])
     same_origin_js = "true" if same_origin_only else "false"
     fetch_mode = "same-origin" if same_origin_only else "cors"
     expr = f"""async (href) => {{
       const maxBytes = {int(max_bytes)};
+      const chunkSize = {int(chunk_size)};
       const allowedHosts = {allowed_js};
       const sameOriginOnly = {same_origin_js};
       const target = new URL(href, window.location.href);
@@ -218,17 +220,147 @@ async def fetch_same_origin_bytes(
       for (let i = 0; i < bytes.length; i += step) {{
         bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
       }}
-      return {{ ok: true, status: resp.status, disp: resp.headers.get('content-disposition') || '', b64: btoa(bin) }};
+      const b64 = btoa(bin);
+      const disp = resp.headers.get('content-disposition') || '';
+      if (b64.length <= chunkSize) {{
+        return {{ ok: true, status: resp.status, disp, b64 }};
+      }}
+      const key = 'b_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+      globalThis.__sfFetchBuf = globalThis.__sfFetchBuf || Object.create(null);
+      globalThis.__sfFetchBuf[key] = b64;
+      return {{ ok: true, status: resp.status, disp, chunked: true, key, totalLen: b64.length }};
     }}"""
     res = await page.evaluate(expr, cleaned, timeout_s=timeout_s)
     if not isinstance(res, dict) or not res.get("ok"):
         status = res.get("status") if isinstance(res, dict) else "unknown"
         detail = f": {res['error']}" if isinstance(res, dict) and res.get("error") else ""
         raise RuntimeError(f"Same-origin fetch failed for {cleaned!r} (HTTP {status}{detail})")
-    raw = base64.b64decode(str(res.get("b64") or ""))
+    if res.get("chunked") and res.get("key"):
+        buf_key = str(res["key"])
+        total_len = int(res.get("totalLen") or 0)
+        max_b64_chars = max(1, ((int(max_bytes) + 2) // 3) * 4)
+        b64_text = await _read_chunked_page_buffer(
+            page,
+            buf_key,
+            total_len,
+            chunk_size=chunk_size,
+            max_chars=max_b64_chars,
+            timeout_s=timeout_s,
+            label=cleaned,
+        )
+    else:
+        b64_text = str(res.get("b64") or "")
+    raw = base64.b64decode(b64_text)
     if not raw:
         raise RuntimeError(f"Same-origin fetch returned empty body for {cleaned!r}")
     return raw, str(res.get("disp") or "")
+
+
+async def _read_chunked_page_buffer(
+    page: Page,
+    buf_key: str,
+    total_len: int,
+    *,
+    chunk_size: int = 40_000,
+    max_chars: int = 32 * 1024 * 1024,
+    timeout_s: float = 45.0,
+    label: str = "buffer",
+) -> str:
+    """Drain a large string from `globalThis.__sfFetchBuf[buf_key]` in bounded chunks and clean up."""
+    if chunk_size <= 0:
+        raise RuntimeError(f"Invalid chunk_size {chunk_size!r} for {label!r}")
+    cleanup_expr = "(k) => { if (globalThis.__sfFetchBuf) { delete globalThis.__sfFetchBuf[k]; } return true; }"
+    if total_len <= 0 or total_len > max_chars:
+        with contextlib.suppress(Exception):
+            await page.evaluate(cleanup_expr, buf_key, timeout_s=10.0)
+        raise RuntimeError(f"Chunked transfer length {total_len} out of bounds (1..{max_chars}) for {label!r}")
+    parts: list[str] = []
+    slice_expr = (
+        "(arg) => { const b = globalThis.__sfFetchBuf; const s = b && b[arg.key]; "
+        "if (typeof s !== 'string') return null; "
+        "const end0 = Math.min(s.length, arg.offset + arg.len); "
+        "let end = end0; "
+        "if (end < s.length) { const code = s.charCodeAt(end - 1); "
+        "if (code >= 0xD800 && code <= 0xDBFF) end += 1; } "
+        "return { piece: s.slice(arg.offset, end), nextOffset: end }; }"
+    )
+    try:
+        offset = 0
+        while offset < total_len:
+            res_slice = await page.evaluate(
+                slice_expr,
+                {"key": buf_key, "offset": offset, "len": chunk_size},
+                timeout_s=min(30.0, max(5.0, timeout_s)),
+            )
+            if isinstance(res_slice, dict):
+                piece = res_slice.get("piece")
+                next_offset = res_slice.get("nextOffset")
+                if (
+                    not isinstance(piece, str)
+                    or not piece
+                    or not isinstance(next_offset, int)
+                    or isinstance(next_offset, bool)
+                    or next_offset <= offset
+                ):
+                    raise RuntimeError(f"Chunked transfer failed at offset {offset} for {label!r}")
+                parts.append(piece)
+                offset = next_offset
+            elif isinstance(res_slice, str) and res_slice:
+                parts.append(res_slice)
+                offset += len(res_slice.encode("utf-16-le")) // 2
+            else:
+                raise RuntimeError(f"Chunked transfer failed at offset {offset} for {label!r}")
+    finally:
+        with contextlib.suppress(Exception):
+            await page.evaluate(cleanup_expr, buf_key, timeout_s=10.0)
+    return "".join(parts)
+
+
+async def evaluate_large_json(
+    page: Page,
+    expression: str,
+    arg: Any = None,
+    *,
+    timeout_s: float = 60.0,
+    chunk_size: int = 16_000,
+    max_bytes: int = 32 * 1024 * 1024,
+) -> Any:
+    """Evaluate a JS function that may return a JSON payload larger than transport evaluate caps (>64 KB).
+
+    When the serialized UTF-8 JSON byte length exceeds `chunk_size`, stores it in
+    `globalThis.__sfFetchBuf[key]` and transfers it in bounded slices, cleaning up in a `finally:` block.
+    Small payloads return inline in a single `page.evaluate()` call.
+    """
+    if chunk_size <= 0:
+        raise RuntimeError(f"Invalid chunk_size {chunk_size!r} for evaluate_large_json")
+    if max_bytes <= 0:
+        raise RuntimeError(f"Invalid max_bytes {max_bytes!r} for evaluate_large_json")
+    wrapped = (
+        "async (__arg) => {\n"
+        f"  const __fn = ({expression});\n"
+        "  const __val = await __fn(__arg);\n"
+        "  if (__val === undefined || __val === null) return __val;\n"
+        "  const __raw = JSON.stringify(__val);\n"
+        f"  if (typeof __raw !== 'string' || new TextEncoder().encode(__raw).length <= {int(chunk_size)}) return __val;\n"
+        "  const __key = 'j_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);\n"
+        "  globalThis.__sfFetchBuf = globalThis.__sfFetchBuf || Object.create(null);\n"
+        "  globalThis.__sfFetchBuf[__key] = __raw;\n"
+        "  return { __sfChunkedJson: true, key: __key, totalLen: __raw.length };\n"
+        "}"
+    )
+    res = await page.evaluate(wrapped, arg, timeout_s=timeout_s)
+    if isinstance(res, dict) and res.get("__sfChunkedJson") and res.get("key"):
+        raw_json = await _read_chunked_page_buffer(
+            page,
+            str(res["key"]),
+            int(res.get("totalLen") or 0),
+            chunk_size=chunk_size,
+            max_chars=max_bytes,
+            timeout_s=timeout_s,
+            label="evaluate_large_json",
+        )
+        return json.loads(raw_json)
+    return res
 
 
 def _validate_login_timeout(login_timeout_s: float) -> float:
@@ -308,33 +440,163 @@ async def run_authenticated_session(
             with contextlib.suppress(Exception):
                 on_live_view(lv_url)
 
-        _emit_stage("login_waiting")
         t_login = time.monotonic()
         deadline = t_login + max(0.5, valid_timeout)
-        last_poll_error: str = ""
-        warned_errors: set[str] = set()
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                timing_buf["login"] = round(time.monotonic() - t_login, 3)
-                suffix = f" (last is_logged_in error: {last_poll_error})" if last_poll_error else ""
-                raise LoginTimeoutError(f"Login timed out after {int(valid_timeout)}s{suffix}")
+        handoff_fn = getattr(page, "handoff_login", None)
+        if callable(handoff_fn) and bool(getattr(page, "supports_handoff", False)):
             try:
-                if await asyncio.wait_for(provider.is_logged_in(page), timeout=min(15.0, remaining)):
+                if await asyncio.wait_for(provider.is_logged_in(page), timeout=min(15.0, valid_timeout)):
                     logged_in = True
-                    break
             except (asyncio.CancelledError, WindowClosedError):
                 raise
             except (asyncio.TimeoutError, Exception) as exc:
-                err_desc = f"{exc.__class__.__name__}: {exc}" if str(exc) else exc.__class__.__name__
-                last_poll_error = err_desc
-                if err_desc not in warned_errors:
-                    warned_errors.add(err_desc)
-                    log.warning("is_logged_in raised %s during login poll", err_desc)
-                else:
-                    log.debug("transient is_logged_in error during login poll: %s", exc)
-            await asyncio.sleep(min(poll_interval, max(0.05, deadline - time.monotonic())))
-        timing_buf["login"] = round(time.monotonic() - t_login, 3)
+                log.debug("initial is_logged_in probe error before handoff: %s", exc)
+
+            if not logged_in:
+                _emit_stage("login_waiting")
+                post_login_url_fn = getattr(provider, "is_post_login_url", None)
+                get_tab_url_fn = getattr(page, "get_tab_url", None)
+                dismiss_handoff_fn = getattr(page, "dismiss_handoff", None)
+                can_passive_watch = callable(post_login_url_fn) and callable(get_tab_url_fn)
+                prompt_msg = (
+                    f"Sign in to {provider.spec.display_name} — will continue automatically (or click Continue)."
+                    if can_passive_watch
+                    else f"Sign in to {provider.spec.display_name}, then click Continue."
+                )
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timing_buf["login"] = round(time.monotonic() - t_login, 3)
+                        raise LoginTimeoutError(f"Login timed out after {int(valid_timeout)}s")
+
+                    handoff_task = asyncio.create_task(handoff_fn(prompt_msg, timeout_s=remaining))
+                    watch_task: asyncio.Task[bool] | None = None
+                    if callable(post_login_url_fn) and callable(get_tab_url_fn):
+
+                        async def _watch_post_login(
+                            _get_tab_url: Callable[[], Any],
+                            _post_login_url: Callable[[str], bool],
+                        ) -> bool:
+                            seen_match = False
+                            while True:
+                                rem = deadline - time.monotonic()
+                                if rem <= 0:
+                                    return False
+                                await asyncio.sleep(min(max(0.2, poll_interval), 1.0, max(0.05, rem)))
+                                tab_url = await _get_tab_url()
+                                if not tab_url or not _post_login_url(tab_url):
+                                    seen_match = False
+                                    continue
+                                if not seen_match:
+                                    seen_match = True
+                                    await asyncio.sleep(min(0.35, max(0.05, deadline - time.monotonic())))
+                                try:
+                                    if await asyncio.wait_for(
+                                        provider.is_logged_in(page),
+                                        timeout=min(15.0, max(1.0, deadline - time.monotonic())),
+                                    ):
+                                        return True
+                                except (asyncio.CancelledError, WindowClosedError):
+                                    raise
+                                except (asyncio.TimeoutError, Exception) as exc:
+                                    log.debug("passive post-login is_logged_in error: %s", exc)
+
+                        watch_task = asyncio.create_task(_watch_post_login(get_tab_url_fn, post_login_url_fn))
+
+                    try:
+                        if watch_task is not None:
+                            done, _pending = await asyncio.wait(
+                                {handoff_task, watch_task},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if watch_task in done and not watch_task.cancelled():
+                                auto_ok = watch_task.result()
+                                if auto_ok:
+                                    if not handoff_task.done():
+                                        if callable(dismiss_handoff_fn):
+                                            await dismiss_handoff_fn("Signed in — starting download…")
+                                        if not handoff_task.done():
+                                            handoff_task.cancel()
+                                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                                            await handoff_task
+                                    logged_in = True
+                                    break
+                            if not watch_task.done():
+                                watch_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await watch_task
+                        outcome = await handoff_task
+                    finally:
+                        if watch_task is not None and not watch_task.done():
+                            watch_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await watch_task
+                        if not handoff_task.done():
+                            handoff_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await handoff_task
+
+                    if outcome == "closed":
+                        raise WindowClosedError("Browser tab was closed before sign-in completed.")
+                    if outcome == "timeout":
+                        timing_buf["login"] = round(time.monotonic() - t_login, 3)
+                        raise LoginTimeoutError(f"Login timed out after {int(valid_timeout)}s")
+                    if outcome == "cancelled":
+                        raise WindowClosedError("Login handoff was cancelled.")
+                    check_remaining = deadline - time.monotonic()
+                    if check_remaining <= 0:
+                        timing_buf["login"] = round(time.monotonic() - t_login, 3)
+                        raise LoginTimeoutError(f"Login timed out after {int(valid_timeout)}s")
+                    try:
+                        if await asyncio.wait_for(provider.is_logged_in(page), timeout=min(15.0, check_remaining)):
+                            logged_in = True
+                            break
+                    except (asyncio.CancelledError, WindowClosedError):
+                        raise
+                    except (asyncio.TimeoutError, Exception) as exc:
+                        log.debug("post-handoff is_logged_in error: %s", exc)
+                    await asyncio.sleep(0.25)
+            timing_buf["login"] = round(time.monotonic() - t_login, 3)
+        else:
+            show_tab_fn = getattr(page, "show_tab", None)
+            can_auto_focus = callable(show_tab_fn) and bool(getattr(page, "auto_focus", False))
+            if can_auto_focus:
+                try:
+                    if await asyncio.wait_for(provider.is_logged_in(page), timeout=min(15.0, valid_timeout)):
+                        logged_in = True
+                except (asyncio.CancelledError, WindowClosedError):
+                    raise
+                except (asyncio.TimeoutError, Exception) as exc:
+                    log.debug("initial is_logged_in probe error before focus: %s", exc)
+            if not logged_in:
+                _emit_stage("login_waiting")
+                if can_auto_focus and callable(show_tab_fn):
+                    with contextlib.suppress(Exception):
+                        await show_tab_fn()
+                last_poll_error: str = ""
+                warned_errors: set[str] = set()
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timing_buf["login"] = round(time.monotonic() - t_login, 3)
+                        suffix = f" (last is_logged_in error: {last_poll_error})" if last_poll_error else ""
+                        raise LoginTimeoutError(f"Login timed out after {int(valid_timeout)}s{suffix}")
+                    try:
+                        if await asyncio.wait_for(provider.is_logged_in(page), timeout=min(15.0, remaining)):
+                            logged_in = True
+                            break
+                    except (asyncio.CancelledError, WindowClosedError):
+                        raise
+                    except (asyncio.TimeoutError, Exception) as exc:
+                        err_desc = f"{exc.__class__.__name__}: {exc}" if str(exc) else exc.__class__.__name__
+                        last_poll_error = err_desc
+                        if err_desc not in warned_errors:
+                            warned_errors.add(err_desc)
+                            log.warning("is_logged_in raised %s during login poll", err_desc)
+                        else:
+                            log.debug("transient is_logged_in error during login poll: %s", exc)
+                    await asyncio.sleep(min(poll_interval, max(0.05, deadline - time.monotonic())))
+            timing_buf["login"] = round(time.monotonic() - t_login, 3)
 
         return await action(page, timing_buf)
     finally:
@@ -439,7 +701,11 @@ async def run_async_fetch(
         session_timings["download"] = round(time.monotonic() - t_dl, 3)
 
         _emit_stage("validating")
-        accounted = {a.artifact_id for a in stage.artifacts} | {s.get("artifact", "") for s in stage.skipped}
+        accounted = (
+            {a.artifact_id for a in stage.artifacts}
+            | {s.get("artifact", "") for s in stage.skipped}
+            | set(stage.coverage.keys())
+        )
         for req_art in requested_artifacts:
             if req_art not in accounted:
                 stage.error(f"Requested artifact {req_art!r} was neither staged nor skipped by provider.")
@@ -451,10 +717,16 @@ async def run_async_fetch(
             period_end=req.period_end,
         )
         has_valid = any(a.valid for a in stage.artifacts)
+        has_unexhausted = any(
+            isinstance(c, dict) and (c.get("exhausted") is False or bool(c.get("truncated_reason")))
+            for c in stage.coverage.values()
+        )
         if stage.errors and has_valid:
             status: Literal["ok", "empty", "partial", "error"] = "partial"
         elif stage.errors:
             status = "error"
+        elif has_unexhausted:
+            status = "partial"
         elif not stage.artifacts:
             status = "empty"
         else:
@@ -495,6 +767,20 @@ async def run_async_fetch(
             stage_dir=kept_dir,
             manifest_path=None,
             errors=(str(exc) or f"Login timed out after {int(effective_req.login_timeout_s)}s",),
+            timings_s=dict(timings),
+        )
+    except WindowClosedError as exc:
+        timings["total"] = round(time.monotonic() - t0, 3)
+        kept_dir = stage.root
+        if stage.owns_dir and not stage.artifacts:
+            shutil.rmtree(stage.root, ignore_errors=True)
+            kept_dir = None
+        return FetchResult(
+            provider=provider.spec.id,
+            status="window_closed",
+            stage_dir=kept_dir,
+            manifest_path=None,
+            errors=(str(exc) or "Browser window was closed before fetch completed.",),
             timings_s=dict(timings),
         )
     except asyncio.CancelledError:

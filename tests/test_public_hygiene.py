@@ -103,6 +103,9 @@ def test_public_protocols_exit_codes_and_timeout_unit_conventions():
     assert isinstance(ExampleBankProvider(), api.Provider)
     assert isinstance(ExampleBankProvider(), api.TargetResolvingProvider)
     assert isinstance(DirectorySink(), api.Sink)
+    assert isinstance(api.PlaywrightHostPlugin(), api.HostPlugin)
+    assert isinstance(api.ChromeHostPlugin(), api.HostPlugin)
+    assert isinstance(api.CdpChromeHostPlugin(), api.HostPlugin)
 
     assert (api.EXIT_OK, api.EXIT_ERROR, api.EXIT_USAGE, api.EXIT_LOGIN_TIMEOUT, api.EXIT_PARTIAL) == (0, 1, 2, 3, 4)
 

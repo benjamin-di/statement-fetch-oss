@@ -907,3 +907,106 @@ def test_pre_public_v1_audit_regressions(tmp_path: Path, monkeypatch, capsys):
     ])
     cap_fail = capsys.readouterr()
     assert rc_fail == 1 and "[dir] ok=False" in cap_fail.out and "SINK ERROR" in cap_fail.err
+
+
+def test_host_plugin_registry_cdp_validation_and_public_cli_hosts(tmp_path: Path, capsys, monkeypatch):
+    # 1. Built-in host plugins are registered and conform to HostPlugin
+    reg = api.PluginRegistry()
+    reg.register_host(api.PlaywrightHostPlugin())
+    reg.register_host(api.ChromeHostPlugin())
+    reg.register_host(api.CdpChromeHostPlugin())
+    assert {"playwright", "chrome", "chrome-attach"}.issubset(set(reg.list_host_ids()))
+    with pytest.raises(api.DuplicatePluginError):
+        reg.register_host(api.ChromeHostPlugin())
+
+    # 2. Custom HostPlugin registration + entry-point discovery
+    class _CustomHostPlugin:
+        id = "custom-host"
+
+        def validate_config(self, config=None) -> None:
+            if config and "bad" in config:
+                raise ValueError("bad option")
+
+        def create(self, config=None):
+            return _FakeHost(_FakePage(tmp_path))
+
+        def check_health(self, config=None) -> dict[str, Any]:
+            return {"ok": True, "detail": "ready"}
+
+    reg.register_host(_CustomHostPlugin())
+    assert isinstance(reg.get_host("custom-host"), api.HostPlugin)
+    assert reg.get_host("custom-host").check_health()["ok"] is True
+
+    # 3. CDP URL validation: allows loopback http/ws and tls wss/https, rejects non-loopback plaintext & userinfo
+    assert _playwright.validate_cdp_url("ws://127.0.0.1:9222/devtools/browser/abc") == "ws://127.0.0.1:9222/devtools/browser/abc"
+    assert _playwright.validate_cdp_url("http://localhost:9222") == "http://localhost:9222"
+    assert _playwright.validate_cdp_url("wss://chrome.example.test/devtools/browser/abc").startswith("wss://")
+    for bad_url in (
+        "",
+        "ws://192.0.2.10:9222/devtools/browser/abc",
+        "http://evil.example:9222",
+        "ws://" + "u" + ":" + "p" + "@127.0.0.1:9222/devtools/browser/abc",
+        "http://127.0.0.1:99999",
+        "file:///etc/passwd",
+    ):
+        with pytest.raises(ValueError):
+            _playwright.validate_cdp_url(bad_url)
+
+    # 4. DevToolsActivePort parsing & stale-vs-live discovery preference
+    dap = tmp_path / "DevToolsActivePort"
+    dap.write_text("9333\n/devtools/browser/test-guid\n", encoding="utf-8")
+    assert _playwright.parse_devtools_active_port(dap) == "ws://127.0.0.1:9333/devtools/browser/test-guid"
+    found = _playwright.discover_chrome_cdp_url(search_paths=[tmp_path / "missing", dap], include_wsl_windows=False, probe_reachable=False)
+    assert found == ("ws://127.0.0.1:9333/devtools/browser/test-guid", dap)
+
+    stale_dap = tmp_path / "StaleDevToolsActivePort"
+    stale_dap.write_text("49991\n/devtools/browser/stale\n", encoding="utf-8")
+    live_dap = tmp_path / "LiveDevToolsActivePort"
+    live_dap.write_text("49992\n/devtools/browser/live\n", encoding="utf-8")
+    monkeypatch.setattr(_playwright, "_check_cdp_tcp_reachable", lambda u, **kw: ":49992/" in u)
+    assert _playwright.discover_chrome_cdp_url(
+        search_paths=[stale_dap, live_dap], include_wsl_windows=False, probe_reachable=True
+    ) == ("ws://127.0.0.1:49992/devtools/browser/live", live_dap)
+
+    bad_dap = tmp_path / "BadDevToolsActivePort"
+    bad_dap.write_text("not-a-port\n/devtools/browser/x\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        _playwright.parse_devtools_active_port(bad_dap)
+
+    # 5. Public CLI --host and --host-opt validation + --dry-run
+    assert cli.main(["fetch", "example-bank", "--host", "chrome", "--host-opt", f"profile={tmp_path / 'prof'}", "--dry-run", "--json"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["host"] == "chrome" and plan["status"] == "dry_run"
+
+    for bad_host_argv in (
+        ["fetch", "example-bank", "--host", "chrome-attach", "--host-opt", "cdp_url=http://evil.example:9222", "--dry-run", "--json"],
+        ["fetch", "example-bank", "--host", "chrome-attach", "--host-opt", "cdp_url=", "--dry-run", "--json"],
+        ["fetch", "example-bank", "--host", "chrome", "--host-opt", "ephemeral=true", "--host-opt", f"profile={tmp_path / 'p'}", "--dry-run", "--json"],
+        ["fetch", "example-bank", "--host", "no-such-host", "--dry-run", "--json"],
+        ["fetch", "example-bank", "--host", "chrome", "--host-opt", "unknown_key=1", "--dry-run", "--json"],
+    ):
+        assert cli.main(bad_host_argv) == 2
+        assert json.loads(capsys.readouterr().out)["status"] == "usage_error"
+
+    # 6. Host-aware doctor: chrome-attach passes when CDP is reachable even without bundled Chromium
+    monkeypatch.setattr(_playwright, "_check_playwright_package", lambda: {"ok": True, "package": "playwright"})
+    monkeypatch.setattr(_playwright, "_check_cdp_tcp_reachable", lambda _u, **kw: True)
+    monkeypatch.setattr(_playwright, "discover_chrome_cdp_url", lambda **kw: ("ws://127.0.0.1:9333/devtools/browser/x", dap))
+    assert cli.main(["doctor", "--host", "chrome-attach", "--json"]) == 0
+    doc_ok = json.loads(capsys.readouterr().out)
+    assert doc_ok["ok"] is True and doc_ok["host"] == "chrome-attach"
+    assert "chrome-attach" in doc_ok["checks"]["plugins"]["hosts"]
+    assert doc_ok["checks"]["chrome-attach"]["cdp_url"] == "ws://127.0.0.1:9333/devtools/browser/x"
+
+    # When no DevToolsActivePort exists, doctor fails with actionable chrome://inspect/#remote-debugging hint
+    monkeypatch.setattr(_playwright, "discover_chrome_cdp_url", lambda **kw: None)
+    assert cli.main(["doctor", "--host", "chrome-attach", "--json"]) == 1
+    doc_fail = json.loads(capsys.readouterr().out)
+    assert doc_fail["ok"] is False
+    assert "chrome://inspect/#remote-debugging" in doc_fail["checks"]["chrome-attach"]["error"]
+
+    # 7. host-setup validates options cleanly
+    assert cli.main(["host-setup", "chrome", "--host-opt", "bad_key=1", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "usage_error"
+    assert cli.main(["host-setup", "chrome", "--host-opt", "ephemeral=true", "--json"]) == 1
+    assert "ephemeral" in json.loads(capsys.readouterr().out)["error"].lower()

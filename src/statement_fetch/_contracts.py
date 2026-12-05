@@ -17,6 +17,7 @@ API_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 1
 PROVIDER_ENTRY_POINT_GROUP = "statement_fetch.providers"
 SINK_ENTRY_POINT_GROUP = "statement_fetch.sinks"
+HOST_ENTRY_POINT_GROUP = "statement_fetch.hosts"
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -179,6 +180,17 @@ class Host(Protocol):
     async def close(self) -> None: ...
 
 
+@runtime_checkable
+class HostPlugin(Protocol):
+    """Pluggable browser host factory registered via `statement_fetch.hosts` entry points."""
+
+    id: str
+
+    def validate_config(self, config: Mapping[str, str] | None = None) -> None: ...
+    def create(self, config: Mapping[str, str] | None = None) -> Host: ...
+    def check_health(self, config: Mapping[str, str] | None = None) -> dict[str, Any]: ...
+
+
 # ---------------------------------------------------------------------------
 # Validation, specification, request, artifact, and result contracts
 # ---------------------------------------------------------------------------
@@ -205,6 +217,12 @@ class ArtifactSpec:
     description: str = ""
     validator: ValidatorFn | None = None
     aliases: tuple[str, ...] = ()
+    period_mode: Literal["listing", "range", "single_period"] = "range"
+    cadence: Literal["daily", "monthly", "quarterly", "annual", "on_demand"] = "monthly"
+    max_lookback_days: int | None = None
+    max_span_days: int | None = None
+    content_addressed: bool = True
+    archive: bool = False
 
 
 @dataclass(frozen=True)
@@ -307,6 +325,12 @@ class ProviderSpec:
                     "default": bool(a.default),
                     "description": a.description,
                     "aliases": list(a.aliases),
+                    "period_mode": a.period_mode,
+                    "cadence": a.cadence,
+                    "max_lookback_days": a.max_lookback_days,
+                    "max_span_days": a.max_span_days,
+                    "content_addressed": bool(a.content_addressed),
+                    "archive": bool(a.archive),
                 }
                 for a in self.artifacts
             ],
@@ -413,7 +437,7 @@ class Artifact:
 @dataclass(frozen=True)
 class FetchResult:
     provider: str
-    status: Literal["ok", "empty", "partial", "login_timeout", "error"]
+    status: Literal["ok", "empty", "partial", "login_timeout", "window_closed", "error"]
     stage_dir: Path | None
     manifest_path: Path | None
     artifacts: tuple[Artifact, ...] = ()

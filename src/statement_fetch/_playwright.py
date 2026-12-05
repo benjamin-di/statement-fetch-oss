@@ -7,12 +7,14 @@ import inspect
 import logging
 import os
 import shutil
+import socket
+import sys
 import tempfile
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from ._contracts import (
     Click,
@@ -116,17 +118,33 @@ def _supports_isolated_context(page: Any) -> bool:
 class NativePage:
     """Async `Page` directly wrapping a Playwright or Patchright async Page."""
 
-    def __init__(self, page: Any, download_dir: Path, *, allowed_hosts: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self,
+        page: Any,
+        download_dir: Path,
+        *,
+        allowed_hosts: tuple[str, ...] = (),
+        auto_focus: bool = False,
+        download_scope: Callable[[], Any] | None = None,
+    ) -> None:
         self._page = page
         self._download_dir = Path(download_dir)
         self._download_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._allowed_hosts = tuple(allowed_hosts)
         self._has_isolated_ctx = _supports_isolated_context(page)
         self._dl_seq = 0
+        self.auto_focus = bool(auto_focus)
+        self._download_scope = download_scope
 
     def bind_page(self, page: Any) -> None:
         self._page = page
         self._has_isolated_ctx = _supports_isolated_context(page)
+
+    async def show_tab(self) -> None:
+        self._check_state()
+        bring = getattr(self._page, "bring_to_front", None)
+        if callable(bring):
+            await bring()
 
     def _check_state(self) -> None:
         if self._page.is_closed():
@@ -168,6 +186,22 @@ class NativePage:
     async def sleep(self, seconds: float) -> None:
         await asyncio.sleep(max(0.0, float(seconds)))
 
+    async def _run_download_trigger(self, trigger: DownloadTrigger, *, timeout_s: float) -> None:
+        if isinstance(trigger, Click):
+            target: Any = self._page
+            for frame_sel in trigger.frames:
+                target = target.frame_locator(frame_sel)
+            click_kwargs: dict[str, Any] = {"timeout": trigger.timeout_ms}
+            if trigger.force:
+                click_kwargs["force"] = True
+            loc = target.locator(trigger.selector)
+            chosen = loc.first if trigger.nth == 0 else loc.nth(trigger.nth)
+            await chosen.click(**click_kwargs)
+        elif isinstance(trigger, Evaluate):
+            await self.evaluate(trigger.expression, trigger.arg, timeout_s=timeout_s)
+        else:
+            raise TypeError(f"Unsupported download trigger: {trigger!r}")
+
     async def download(
         self,
         trigger: DownloadTrigger,
@@ -178,42 +212,91 @@ class NativePage:
         self._check_state()
         self._dl_seq += 1
         seq = self._dl_seq
-        trigger_done = False
-        try:
-            async with self._page.expect_download(timeout=int(max(1.0, timeout_s) * 1000)) as dl_info:
-                if isinstance(trigger, Click):
-                    target: Any = self._page
-                    for frame_sel in trigger.frames:
-                        target = target.frame_locator(frame_sel)
-                    click_kwargs: dict[str, Any] = {"timeout": trigger.timeout_ms}
-                    if trigger.force:
-                        click_kwargs["force"] = True
-                    loc = target.locator(trigger.selector)
-                    chosen = loc.first if trigger.nth == 0 else loc.nth(trigger.nth)
-                    await chosen.click(**click_kwargs)
-                elif isinstance(trigger, Evaluate):
-                    await self.evaluate(trigger.expression, trigger.arg, timeout_s=timeout_s)
+        scope_cm = self._download_scope() if self._download_scope is not None else contextlib.nullcontext()
+        async with scope_cm:
+            trigger_done = False
+            dl_popups: list[Any] = []
+            can_listen_events = hasattr(self._page, "on") and hasattr(self._page, "remove_listener")
+            try:
+                if can_listen_events:
+                    loop = asyncio.get_running_loop()
+                    dl_future: asyncio.Future[Any] = loop.create_future()
+                    dl_source_popups: list[Any] = []
+                    seen_popups: set[int] = set()
+
+                    def _on_download(dl_obj: Any, source_popup: Any = None) -> None:
+                        if not dl_future.done():
+                            if source_popup is not None:
+                                dl_source_popups.append(source_popup)
+                            dl_future.set_result(dl_obj)
+
+                    def _on_main_dl(dl_obj: Any) -> None:
+                        _on_download(dl_obj, None)
+
+                    def _on_popup(pop_page: Any) -> None:
+                        if id(pop_page) in seen_popups or pop_page is self._page:
+                            return
+                        seen_popups.add(id(pop_page))
+                        dl_popups.append(pop_page)
+                        if hasattr(pop_page, "on"):
+                            pop_page.on("download", lambda d, _p=pop_page: _on_download(d, _p))
+
+                    ctx_obj = getattr(self._page, "context", None)
+                    listen_ctx = (
+                        ctx_obj is not None
+                        and hasattr(ctx_obj, "on")
+                        and hasattr(ctx_obj, "remove_listener")
+                    )
+                    self._page.on("download", _on_main_dl)
+                    self._page.on("popup", _on_popup)
+                    if listen_ctx and ctx_obj is not None:
+                        ctx_obj.on("page", _on_popup)
+                    try:
+                        await self._run_download_trigger(trigger, timeout_s=timeout_s)
+                        trigger_done = True
+                        dl = await asyncio.wait_for(dl_future, timeout=max(1.0, float(timeout_s)))
+                    finally:
+                        with contextlib.suppress(Exception):
+                            self._page.remove_listener("download", _on_main_dl)
+                        with contextlib.suppress(Exception):
+                            self._page.remove_listener("popup", _on_popup)
+                        if listen_ctx and ctx_obj is not None:
+                            with contextlib.suppress(Exception):
+                                ctx_obj.remove_listener("page", _on_popup)
                 else:
-                    raise TypeError(f"Unsupported download trigger: {trigger!r}")
-                trigger_done = True
-            dl = await asyncio.wait_for(dl_info.value, timeout=timeout_s)
-        except Exception as exc:
-            if trigger_done and (isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or type(exc).__name__ == "TimeoutError"):
-                raise DownloadTimeoutError(f"Timed out waiting for download ({suffixes or 'any'}) after {timeout_s}s") from exc
-            raise
-        raw_suggested = str(getattr(dl, "suggested_filename", "") or f"download-{seq}.bin")
-        try:
-            suggested = sanitize_filename(raw_suggested)
-        except ValueError:
-            suggested = f"download-{seq}.bin"
-        if suffixes and not any(suggested.lower().endswith(s.lower()) for s in suffixes):
-            if hasattr(dl, "delete"):
-                with contextlib.suppress(Exception):
-                    await dl.delete()
-            raise DownloadMismatchError(f"Downloaded file {suggested!r} did not match expected suffixes {suffixes!r}")
-        dest = self._download_dir / f"{seq:03d}-{suggested}"
-        await asyncio.wait_for(dl.save_as(str(dest)), timeout=timeout_s)
-        return dest
+                    async with self._page.expect_download(timeout=int(max(1.0, timeout_s) * 1000)) as dl_info:
+                        await self._run_download_trigger(trigger, timeout_s=timeout_s)
+                        trigger_done = True
+                    dl = await asyncio.wait_for(dl_info.value, timeout=timeout_s)
+            except Exception as exc:
+                if trigger_done and (isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or type(exc).__name__ == "TimeoutError"):
+                    raise DownloadTimeoutError(f"Timed out waiting for download ({suffixes or 'any'}) after {timeout_s}s") from exc
+                raise
+
+            popups_to_close = dl_source_popups if can_listen_events and dl_source_popups else dl_popups
+            raw_suggested = str(getattr(dl, "suggested_filename", "") or f"download-{seq}.bin")
+            try:
+                suggested = sanitize_filename(raw_suggested)
+            except ValueError:
+                suggested = f"download-{seq}.bin"
+            if suffixes and not any(suggested.lower().endswith(s.lower()) for s in suffixes):
+                if hasattr(dl, "delete"):
+                    with contextlib.suppress(Exception):
+                        await dl.delete()
+                for pop in popups_to_close:
+                    with contextlib.suppress(Exception):
+                        if not pop.is_closed():
+                            await pop.close()
+                raise DownloadMismatchError(f"Downloaded file {suggested!r} did not match expected suffixes {suffixes!r}")
+            dest = self._download_dir / f"{seq:03d}-{suggested}"
+            try:
+                await asyncio.wait_for(dl.save_as(str(dest)), timeout=timeout_s)
+            finally:
+                for pop in popups_to_close:
+                    with contextlib.suppress(Exception):
+                        if not pop.is_closed():
+                            await pop.close()
+            return dest
 
     async def fetch_bytes(
         self,
@@ -256,17 +339,6 @@ async def _attach_cdp_host_guard(
     if not hasattr(ctx, "new_cdp_session"):
         return False
     task_bag = tasks if tasks is not None else set()
-    try:
-        cdp = await ctx.new_cdp_session(page)
-        if not hasattr(cdp, "on"):
-            return False
-        tree = await cdp.send("Page.getFrameTree")
-        main_frame_id = str(((tree or {}).get("frameTree") or {}).get("frame", {}).get("id") or "")
-        await cdp.send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": "Request"}]})
-    except Exception as exc:
-        log.debug("CDP Fetch guard unavailable, falling back to route guard: %s", exc)
-        return False
-
     async def _on_paused(params: dict[str, Any]) -> None:
         req_id = params.get("requestId")
         if not req_id:
@@ -282,7 +354,17 @@ async def _attach_cdp_host_guard(
         except Exception:
             pass
 
-    cdp.on("Fetch.requestPaused", lambda p: _spawn_task(task_bag, _on_paused(p)))
+    try:
+        cdp = await ctx.new_cdp_session(page)
+        if not hasattr(cdp, "on"):
+            return False
+        tree = await cdp.send("Page.getFrameTree")
+        main_frame_id = str(((tree or {}).get("frameTree") or {}).get("frame", {}).get("id") or "")
+        cdp.on("Fetch.requestPaused", lambda p: _spawn_task(task_bag, _on_paused(p)))
+        await cdp.send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": "Request"}]})
+    except Exception as exc:
+        log.debug("CDP Fetch guard unavailable, falling back to route guard: %s", exc)
+        return False
     return True
 
 
@@ -312,6 +394,21 @@ async def _install_host_guard(
         guarded_pages.add(page)
     page_locks: weakref.WeakKeyDictionary[Any, asyncio.Lock] = weakref.WeakKeyDictionary()
 
+    async def _ensure_page_cdp(target_page: Any) -> None:
+        if not cdp_supported or target_page is None or target_page in guarded_pages:
+            return
+        lock = page_locks.get(target_page)
+        if lock is None:
+            lock = asyncio.Lock()
+            page_locks[target_page] = lock
+        async with lock:
+            if target_page not in guarded_pages:
+                if await _attach_cdp_host_guard(ctx, target_page, allowed_hosts, tasks=task_bag):
+                    guarded_pages.add(target_page)
+
+    if cdp_supported and hasattr(ctx, "on"):
+        ctx.on("page", lambda new_pg: _spawn_task(task_bag, _ensure_page_cdp(new_pg)))
+
     async def _guard(route: Any) -> None:
         req = route.request
         is_top = False
@@ -329,14 +426,7 @@ async def _install_host_guard(
             return
         if is_top and (not cdp_supported or req_page is None or req_page not in guarded_pages):
             if cdp_supported and req_page is not None and req_page not in guarded_pages:
-                lock = page_locks.get(req_page)
-                if lock is None:
-                    lock = asyncio.Lock()
-                    page_locks[req_page] = lock
-                async with lock:
-                    if req_page not in guarded_pages:
-                        if await _attach_cdp_host_guard(ctx, req_page, allowed_hosts, tasks=task_bag):
-                            guarded_pages.add(req_page)
+                _spawn_task(task_bag, _ensure_page_cdp(req_page))
             # Popup's first navigation (or non-CDP fallback) is not covered by CDP Fetch.enable yet;
             # resolve any 3xx redirect chain hop-by-hop before continuing.
             if hasattr(route, "fetch"):
@@ -516,3 +606,776 @@ class PlaywrightHost:
             if self._dl_dir is not None:
                 dl_dir, self._dl_dir = self._dl_dir, None
                 shutil.rmtree(dl_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Native Chrome hosts (dedicated persistent profile & CDP attach) + HostPlugins
+# ---------------------------------------------------------------------------
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_BOOL_TRUE = frozenset({"1", "true", "yes", "on"})
+_BOOL_FALSE = frozenset({"0", "false", "no", "off"})
+_CHROME_REMOTE_DEBUG_HINT = (
+    "Open chrome://inspect/#remote-debugging in Chrome and enable remote debugging, "
+    "or pass --host-opt cdp_url=http://127.0.0.1:9222."
+)
+
+
+def _parse_bool_opt(raw: str, *, key: str) -> bool:
+    low = raw.strip().lower()
+    if low in _BOOL_TRUE:
+        return True
+    if low in _BOOL_FALSE:
+        return False
+    raise ValueError(f"Invalid boolean host option {key}={raw!r}; expected true or false.")
+
+
+def _resolve_playwright_factory(custom_factory: Callable[[], Any] | None = None) -> Callable[[], Any]:
+    if custom_factory is not None:
+        return custom_factory
+    for mod_name in ("playwright.async_api", "patchright.async_api"):
+        try:
+            mod = __import__(mod_name, fromlist=["async_playwright"])
+            factory = getattr(mod, "async_playwright", None)
+            if factory is not None:
+                return factory
+        except ImportError:
+            continue
+    raise RuntimeError(
+        "Playwright is required for this host. "
+        "Install with: pip install \"statement-fetch[playwright]\""
+    )
+
+
+def _check_playwright_package() -> dict[str, Any]:
+    for mod_name in ("playwright.async_api", "patchright.async_api"):
+        try:
+            mod = __import__(mod_name, fromlist=["async_playwright"])
+            if getattr(mod, "async_playwright", None) is not None:
+                return {"ok": True, "package": mod_name.split(".", 1)[0]}
+        except ImportError:
+            continue
+    return {
+        "ok": False,
+        "error": 'playwright not installed (install with: pip install "statement-fetch[playwright]")',
+    }
+
+
+def default_chrome_profile_dir() -> Path:
+    """Return the default per-user dedicated Chrome profile directory for `--host chrome`."""
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return base / "statement-fetch" / "chrome"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "statement-fetch" / "chrome"
+    xdg = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "statement-fetch" / "chrome"
+
+
+def validate_cdp_url(raw_url: str) -> str:
+    """Validate a CDP endpoint URL (loopback `http`/`ws`, or TLS `https`/`wss`; no userinfo)."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned or any(ord(c) < 32 for c in cleaned) or "\\" in cleaned:
+        raise ValueError(f"Invalid CDP URL: {raw_url!r}")
+    parts = urlsplit(cleaned)
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower().rstrip(".")
+    if scheme not in ("http", "https", "ws", "wss") or not host:
+        raise ValueError(f"Invalid CDP URL {raw_url!r}; expected http(s):// or ws(s):// with a host.")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(f"Refused userinfo in CDP URL: {raw_url!r}")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in CDP URL: {raw_url!r}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Out-of-range port {port} in CDP URL: {raw_url!r}")
+    if scheme in ("http", "ws") and host not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            f"Refused non-loopback plaintext CDP URL {raw_url!r}; use loopback (127.0.0.1/localhost) or wss://."
+        )
+    return cleaned
+
+
+def parse_devtools_active_port(path: Path) -> str:
+    """Parse a Chrome `DevToolsActivePort` file into a `ws://127.0.0.1:<port><ws_path>` URL."""
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if len(lines) < 2:
+        raise ValueError(f"Malformed DevToolsActivePort file at {path}: expected 2 lines.")
+    try:
+        port = int(lines[0])
+    except ValueError as exc:
+        raise ValueError(f"Malformed port in DevToolsActivePort file at {path}: {lines[0]!r}") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Out-of-range port {port} in DevToolsActivePort file at {path}")
+    ws_path = lines[1]
+    if not ws_path.startswith("/"):
+        raise ValueError(f"Malformed WebSocket path in DevToolsActivePort file at {path}: {ws_path!r}")
+    return f"ws://127.0.0.1:{port}{ws_path}"
+
+
+def _is_wsl() -> bool:
+    if sys.platform != "linux":
+        return False
+    try:
+        return "microsoft" in Path("/proc/version").read_text(encoding="utf-8", errors="ignore").lower()
+    except OSError:
+        return False
+
+
+def _candidate_devtools_active_port_paths(*, include_wsl_windows: bool = True) -> list[Path]:
+    paths: list[Path] = []
+    if os.name == "nt":
+        local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        paths.extend([
+            local_app / "Google" / "Chrome" / "User Data" / "DevToolsActivePort",
+            local_app / "Google" / "Chrome Beta" / "User Data" / "DevToolsActivePort",
+            local_app / "Chromium" / "User Data" / "DevToolsActivePort",
+            local_app / "Microsoft" / "Edge" / "User Data" / "DevToolsActivePort",
+        ])
+    elif sys.platform == "darwin":
+        app_sup = Path.home() / "Library" / "Application Support"
+        paths.extend([
+            app_sup / "Google" / "Chrome" / "DevToolsActivePort",
+            app_sup / "Google" / "Chrome Beta" / "DevToolsActivePort",
+            app_sup / "Chromium" / "DevToolsActivePort",
+            app_sup / "Microsoft Edge" / "DevToolsActivePort",
+        ])
+    else:
+        xdg = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+        cfg = Path(xdg) if xdg else (Path.home() / ".config")
+        paths.extend([
+            cfg / "google-chrome" / "DevToolsActivePort",
+            cfg / "google-chrome-beta" / "DevToolsActivePort",
+            cfg / "chromium" / "DevToolsActivePort",
+            cfg / "microsoft-edge" / "DevToolsActivePort",
+        ])
+        if include_wsl_windows and _is_wsl():
+            users_root = Path("/mnt/c/Users")
+            if users_root.is_dir():
+                wsl_candidates: list[Path] = []
+                for rel in (
+                    "AppData/Local/Google/Chrome/User Data/DevToolsActivePort",
+                    "AppData/Local/Chromium/User Data/DevToolsActivePort",
+                    "AppData/Local/Microsoft/Edge/User Data/DevToolsActivePort",
+                ):
+                    with contextlib.suppress(OSError):
+                        for user_dir in users_root.iterdir():
+                            cand = user_dir / rel
+                            if cand.is_file():
+                                wsl_candidates.append(cand)
+                wsl_candidates.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
+                paths.extend(wsl_candidates)
+    return paths
+
+
+def discover_chrome_cdp_url(
+    *,
+    search_paths: list[Path] | None = None,
+    include_wsl_windows: bool = True,
+    probe_reachable: bool = True,
+) -> tuple[str, Path] | None:
+    """Auto-discover a running Chrome's CDP WebSocket URL from `DevToolsActivePort`.
+
+    When multiple `DevToolsActivePort` files exist (e.g. a stale crashed profile alongside a live browser),
+    prefers the first TCP-reachable endpoint and falls back to the first parseable file only if none answer.
+    """
+    candidates = (
+        list(search_paths)
+        if search_paths is not None
+        else _candidate_devtools_active_port_paths(include_wsl_windows=include_wsl_windows)
+    )
+    first_parsed: tuple[str, Path] | None = None
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            ws_url = parse_devtools_active_port(cand)
+        except (OSError, ValueError):
+            continue
+        if not probe_reachable or _check_cdp_tcp_reachable(ws_url, timeout_s=0.4):
+            return ws_url, cand
+        if first_parsed is None:
+            first_parsed = (ws_url, cand)
+    return first_parsed
+
+
+def _check_cdp_tcp_reachable(cdp_url: str, *, timeout_s: float = 1.5) -> bool:
+    parts = urlsplit(cdp_url)
+    host = parts.hostname or ""
+    if not host:
+        return False
+    default_port = 443 if parts.scheme.lower() in ("https", "wss") else 80
+    port = parts.port or default_port
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
+def _detect_system_chrome_channel(channel: str) -> str | None:
+    """Best-effort check for an installed Chrome/Edge browser matching Playwright's `channel` lookup."""
+    ch = (channel or "chrome").strip().lower()
+    if ch == "chromium":
+        pw_info = check_playwright_available()
+        exe = pw_info.get("executable")
+        return str(exe) if pw_info.get("ok") and exe else None
+    if os.name == "nt":
+        roots = [
+            Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")),
+            Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")),
+            Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")),
+        ]
+        rel_map: dict[str, tuple[str, ...]] = {
+            "chrome": (r"Google\Chrome\Application\chrome.exe",),
+            "chrome-beta": (r"Google\Chrome Beta\Application\chrome.exe",),
+            "msedge": (r"Microsoft\Edge\Application\msedge.exe",),
+        }
+        for root in roots:
+            for rel in rel_map.get(ch, ()):
+                cand = root / rel
+                if cand.is_file():
+                    return str(cand)
+        return None
+    if sys.platform == "darwin":
+        mac_map: dict[str, str] = {
+            "chrome": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "chrome-beta": "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
+            "msedge": "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        }
+        cand_str = mac_map.get(ch)
+        return cand_str if cand_str and Path(cand_str).is_file() else None
+    linux_map: dict[str, tuple[str, ...]] = {
+        "chrome": ("/opt/google/chrome/chrome",),
+        "chrome-beta": ("/opt/google/chrome-beta/chrome",),
+        "msedge": ("/opt/microsoft/msedge/msedge",),
+    }
+    for path_str in linux_map.get(ch, ()):
+        if Path(path_str).is_file():
+            return path_str
+    return None
+
+
+class ChromeProfileHost:
+    """System Chrome host with a dedicated `0o700` persistent (or ephemeral) profile and full context confinement."""
+
+    name = "chrome"
+
+    def __init__(
+        self,
+        *,
+        channel: str | None = "chrome",
+        profile_dir: Path | None = None,
+        ephemeral: bool = False,
+        headless: bool = False,
+        executable_path: str | None = None,
+        playwright_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        self._channel = channel
+        self._profile_dir = Path(profile_dir).expanduser() if profile_dir is not None else None
+        self._ephemeral = bool(ephemeral)
+        self._headless = bool(headless)
+        self._executable_path = executable_path
+        self._factory = playwright_factory
+        self._pw_cm: Any = None
+        self._ctx: Any = None
+        self._dl_dir: Path | None = None
+        self._temp_profile_dir: Path | None = None
+        self._guard_tasks: set[asyncio.Task[Any]] = set()
+
+    async def __aenter__(self) -> ChromeProfileHost:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.close()
+
+    async def open(self, url: str, *, allowed_hosts: tuple[str, ...]) -> Page:
+        if self._ctx is not None or self._pw_cm is not None:
+            raise RuntimeError("ChromeProfileHost is already open; call close() before reopening.")
+        factory = _resolve_playwright_factory(self._factory)
+        self._dl_dir = Path(tempfile.mkdtemp(prefix="sf-pw-dl-"))
+        os.chmod(self._dl_dir, 0o700)
+        if self._ephemeral:
+            self._temp_profile_dir = Path(tempfile.mkdtemp(prefix="sf-chrome-prof-"))
+            os.chmod(self._temp_profile_dir, 0o700)
+            active_profile = self._temp_profile_dir
+        else:
+            active_profile = self._profile_dir or default_chrome_profile_dir()
+            if active_profile.is_symlink():
+                raise ValueError(f"Refused symlink Chrome profile directory: {active_profile}")
+            if active_profile.exists() and not active_profile.is_dir():
+                raise ValueError(f"Chrome profile path exists and is not a directory: {active_profile}")
+            active_profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                os.chmod(active_profile, 0o700)
+        try:
+            self._pw_cm = factory()
+            pw = await self._pw_cm.__aenter__()
+            launch_kwargs: dict[str, Any] = {
+                "headless": self._headless,
+                "accept_downloads": True,
+                "no_viewport": True,
+                "args": [
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                ],
+                "ignore_default_args": ["--disable-extensions", "--enable-automation"],
+            }
+            if self._executable_path:
+                launch_kwargs["executable_path"] = self._executable_path
+            elif self._channel:
+                launch_kwargs["channel"] = self._channel
+            try:
+                self._ctx = await pw.chromium.launch_persistent_context(str(active_profile), **launch_kwargs)
+            except Exception as exc:
+                msg = str(exc)
+                if any(tok in msg for tok in ("ProcessSingleton", "SingletonLock", "profile directory is already in use")):
+                    raise RuntimeError(
+                        f"Chrome profile {active_profile} is already open in another browser window. "
+                        "Close that window or pass --host-opt ephemeral=true."
+                    ) from exc
+                raise
+            page = self._ctx.pages[0] if self._ctx.pages else await self._ctx.new_page()
+            await _install_host_guard(self._ctx, page, allowed_hosts, tasks=self._guard_tasks)
+            await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+            return NativePage(page, self._dl_dir, allowed_hosts=allowed_hosts)
+        except BaseException:
+            await self.close()
+            raise
+
+    async def launch_setup(self, url: str = "chrome://extensions/") -> Path:
+        """Open the dedicated Chrome profile unconfined so the user can install extensions, then wait for close."""
+        if self._ephemeral:
+            raise ValueError("Cannot run profile setup with ephemeral=true.")
+        if self._ctx is not None or self._pw_cm is not None:
+            raise RuntimeError("ChromeProfileHost is already open; call close() before reopening.")
+        active_profile = self._profile_dir or default_chrome_profile_dir()
+        if active_profile.is_symlink():
+            raise ValueError(f"Refused symlink Chrome profile directory: {active_profile}")
+        if active_profile.exists() and not active_profile.is_dir():
+            raise ValueError(f"Chrome profile path exists and is not a directory: {active_profile}")
+        active_profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(active_profile, 0o700)
+        factory = _resolve_playwright_factory(self._factory)
+        try:
+            self._pw_cm = factory()
+            pw = await self._pw_cm.__aenter__()
+            launch_kwargs: dict[str, Any] = {
+                "headless": self._headless,
+                "accept_downloads": True,
+                "no_viewport": True,
+                "args": [
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                ],
+                "ignore_default_args": ["--disable-extensions", "--enable-automation"],
+            }
+            if self._executable_path:
+                launch_kwargs["executable_path"] = self._executable_path
+            elif self._channel:
+                launch_kwargs["channel"] = self._channel
+            try:
+                self._ctx = await pw.chromium.launch_persistent_context(str(active_profile), **launch_kwargs)
+            except Exception as exc:
+                msg = str(exc)
+                if any(tok in msg for tok in ("ProcessSingleton", "SingletonLock", "profile directory is already in use")):
+                    raise RuntimeError(
+                        f"Chrome profile {active_profile} is already open in another browser window. Close it first."
+                    ) from exc
+                raise
+            page = self._ctx.pages[0] if self._ctx.pages else await self._ctx.new_page()
+            closed = asyncio.Event()
+            self._ctx.on("close", lambda *_a: closed.set())
+            if url:
+                with contextlib.suppress(Exception):
+                    await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+            await closed.wait()
+            return active_profile
+        finally:
+            await self.close()
+
+    async def close(self) -> None:
+        pending = list(self._guard_tasks)
+        self._guard_tasks.clear()
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        try:
+            if pending:
+                with contextlib.suppress(Exception):
+                    await asyncio.gather(*pending, return_exceptions=True)
+            if self._ctx is not None:
+                ctx, self._ctx = self._ctx, None
+                with contextlib.suppress(Exception):
+                    await ctx.close()
+            if self._pw_cm is not None:
+                pw_cm, self._pw_cm = self._pw_cm, None
+                with contextlib.suppress(Exception):
+                    await pw_cm.__aexit__(None, None, None)
+        finally:
+            self._ctx = None
+            self._pw_cm = None
+            if self._dl_dir is not None:
+                dl_dir, self._dl_dir = self._dl_dir, None
+                shutil.rmtree(dl_dir, ignore_errors=True)
+            if self._temp_profile_dir is not None:
+                prof_dir, self._temp_profile_dir = self._temp_profile_dir, None
+                shutil.rmtree(prof_dir, ignore_errors=True)
+
+
+class CdpChromeHost:
+    """Attach to an already-running Chrome via native CDP (`DevToolsActivePort` or explicit `cdp_url`).
+
+    Uses per-tab CDP `Fetch.enable` confinement only (never installs `ctx.route` on the user's shared
+    browser context) and closes only the tab(s) it opened on teardown without terminating Chrome.
+    """
+
+    name = "chrome-attach"
+
+    def __init__(
+        self,
+        *,
+        cdp_url: str = "",
+        playwright_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        self._cdp_url = validate_cdp_url(cdp_url) if (cdp_url or "").strip() else ""
+        self._factory = playwright_factory
+        self._pw_cm: Any = None
+        self._browser: Any = None
+        self._browser_cdp: Any = None
+        self._owned_pages: list[Any] = []
+        self._dl_dir: Path | None = None
+        self._cdp_artifacts_dir: Path | None = None
+        self._guard_tasks: set[asyncio.Task[Any]] = set()
+
+    async def __aenter__(self) -> CdpChromeHost:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.close()
+
+    def _resolve_endpoint(self) -> str:
+        if self._cdp_url:
+            return self._cdp_url
+        found = discover_chrome_cdp_url()
+        if found is None:
+            raise RuntimeError(
+                f"Could not find a running Chrome with remote debugging enabled. {_CHROME_REMOTE_DEBUG_HINT}"
+            )
+        ws_url, port_file = found
+        if _is_wsl() and str(port_file).startswith("/mnt/c/") and not _check_cdp_tcp_reachable(ws_url, timeout_s=0.4):
+            raise RuntimeError(
+                f"Found Windows Chrome DevToolsActivePort at {port_file}, but {ws_url} is unreachable from WSL2. "
+                "Enable WSL mirrored networking, run statement-fetch from Windows, or pass --host-opt cdp_url=..."
+            )
+        return ws_url
+
+    async def _set_download_behavior(self, behavior: str, *, download_path: str | None = None) -> None:
+        if self._browser_cdp is None:
+            return
+        params: dict[str, Any] = {"behavior": behavior}
+        if download_path is not None:
+            params["downloadPath"] = download_path
+            params["eventsEnabled"] = True
+        with contextlib.suppress(Exception):
+            await self._browser_cdp.send("Browser.setDownloadBehavior", params)
+
+    @contextlib.asynccontextmanager
+    async def _scoped_download_behavior(self) -> Any:
+        if self._cdp_artifacts_dir is not None:
+            await self._set_download_behavior("allowAndName", download_path=str(self._cdp_artifacts_dir))
+        try:
+            yield
+        finally:
+            await self._set_download_behavior("default")
+
+    async def open(self, url: str, *, allowed_hosts: tuple[str, ...]) -> Page:
+        if self._browser is not None or self._pw_cm is not None:
+            raise RuntimeError("CdpChromeHost is already open; call close() before reopening.")
+        endpoint = self._resolve_endpoint()
+        factory = _resolve_playwright_factory(self._factory)
+        self._dl_dir = Path(tempfile.mkdtemp(prefix="sf-pw-dl-"))
+        os.chmod(self._dl_dir, 0o700)
+        self._cdp_artifacts_dir = Path(tempfile.mkdtemp(prefix="sf-cdp-art-"))
+        os.chmod(self._cdp_artifacts_dir, 0o700)
+        try:
+            self._pw_cm = factory()
+            pw = await self._pw_cm.__aenter__()
+            print(
+                "[chrome-attach] Connecting to Chrome via CDP (approve the remote debugging prompt in Chrome if shown)...",
+                file=sys.stderr,
+                flush=True,
+            )
+            cdp_kwargs: dict[str, Any] = {"timeout": 60_000}
+            try:
+                if "artifacts_dir" in inspect.signature(pw.chromium.connect_over_cdp).parameters:
+                    cdp_kwargs["artifacts_dir"] = str(self._cdp_artifacts_dir)
+            except (TypeError, ValueError):
+                pass
+            self._browser = await pw.chromium.connect_over_cdp(endpoint, **cdp_kwargs)
+            if hasattr(self._browser, "new_browser_cdp_session"):
+                with contextlib.suppress(Exception):
+                    self._browser_cdp = await self._browser.new_browser_cdp_session()
+                    # Immediately restore default download behavior so user downloads in unrelated tabs
+                    # are never redirected to Playwright's temporary artifacts directory and deleted on close.
+                    await self._set_download_behavior("default")
+            ctx = self._browser.contexts[0] if self._browser.contexts else await self._browser.new_context(accept_downloads=True)
+            page = await ctx.new_page()
+            self._owned_pages = [page]
+            guarded = await _attach_cdp_host_guard(ctx, page, allowed_hosts, tasks=self._guard_tasks)
+            if not guarded:
+                raise RuntimeError("Failed to attach CDP Fetch host guard to attached Chrome tab.")
+
+            def _on_popup(pop_page: Any) -> None:
+                self._owned_pages.append(pop_page)
+
+                async def _close_if_disallowed(target_page: Any) -> bool:
+                    cur = str(getattr(target_page, "url", "") or "")
+                    if cur and not allowed_document(cur, hosts=allowed_hosts):
+                        with contextlib.suppress(Exception):
+                            if not target_page.is_closed():
+                                await target_page.close()
+                        return True
+                    return False
+
+                async def _guard_popup() -> None:
+                    with contextlib.suppress(Exception):
+                        if await _close_if_disallowed(pop_page):
+                            return
+                        await _attach_cdp_host_guard(ctx, pop_page, allowed_hosts, tasks=self._guard_tasks)
+                        await _close_if_disallowed(pop_page)
+
+                if hasattr(pop_page, "on"):
+                    def _on_nav(frame: Any) -> None:
+                        if getattr(frame, "parent_frame", None) is None:
+                            _spawn_task(self._guard_tasks, _close_if_disallowed(pop_page))
+
+                    pop_page.on("framenavigated", _on_nav)
+                _spawn_task(self._guard_tasks, _guard_popup())
+
+            if hasattr(page, "on"):
+                page.on("popup", _on_popup)
+            await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+            return NativePage(
+                page,
+                self._dl_dir,
+                allowed_hosts=allowed_hosts,
+                auto_focus=True,
+                download_scope=self._scoped_download_behavior if self._browser_cdp is not None else None,
+            )
+        except BaseException:
+            await self.close()
+            raise
+
+    async def close(self) -> None:
+        pending = list(self._guard_tasks)
+        self._guard_tasks.clear()
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        try:
+            if pending:
+                with contextlib.suppress(Exception):
+                    await asyncio.gather(*pending, return_exceptions=True)
+            await self._set_download_behavior("default")
+            if self._browser_cdp is not None:
+                bcdp, self._browser_cdp = self._browser_cdp, None
+                with contextlib.suppress(Exception):
+                    await bcdp.detach()
+            owned, self._owned_pages = list(self._owned_pages), []
+            for pg in reversed(owned):
+                with contextlib.suppress(Exception):
+                    if not pg.is_closed():
+                        await pg.close()
+            if self._browser is not None:
+                browser, self._browser = self._browser, None
+                with contextlib.suppress(Exception):
+                    await browser.close()
+            if self._pw_cm is not None:
+                pw_cm, self._pw_cm = self._pw_cm, None
+                with contextlib.suppress(Exception):
+                    await pw_cm.__aexit__(None, None, None)
+        finally:
+            self._owned_pages = []
+            self._browser_cdp = None
+            self._browser = None
+            self._pw_cm = None
+            if self._dl_dir is not None:
+                dl_dir, self._dl_dir = self._dl_dir, None
+                shutil.rmtree(dl_dir, ignore_errors=True)
+            if self._cdp_artifacts_dir is not None:
+                art_dir, self._cdp_artifacts_dir = self._cdp_artifacts_dir, None
+                shutil.rmtree(art_dir, ignore_errors=True)
+
+
+class PlaywrightHostPlugin:
+    """Built-in `statement_fetch.hosts` plugin for isolated ephemeral Playwright Chromium."""
+
+    id = "playwright"
+    _ALLOWED_KEYS = frozenset({"headless", "channel"})
+
+    def validate_config(self, config: Mapping[str, str] | None = None) -> None:
+        cfg = dict(config or {})
+        unknown = sorted(set(cfg) - self._ALLOWED_KEYS)
+        if unknown:
+            raise ValueError(f"Unknown host option(s) for {self.id!r}: {', '.join(unknown)}")
+        if "headless" in cfg:
+            _parse_bool_opt(cfg["headless"], key="headless")
+
+    def create(self, config: Mapping[str, str] | None = None) -> PlaywrightHost:
+        from . import api as _api
+
+        self.validate_config(config)
+        cfg = dict(config or {})
+        headless = _parse_bool_opt(cfg["headless"], key="headless") if "headless" in cfg else False
+        channel = (cfg.get("channel") or "").strip() or None
+        return _api.PlaywrightHost(headless=headless, channel=channel)
+
+    def check_health(self, config: Mapping[str, str] | None = None) -> dict[str, Any]:
+        self.validate_config(config)
+        cfg = dict(config or {})
+        channel = (cfg.get("channel") or "").strip()
+        if channel:
+            pkg = _check_playwright_package()
+            if not pkg.get("ok"):
+                return pkg
+            found = _detect_system_chrome_channel(channel)
+            if found:
+                return {"ok": True, "package": pkg.get("package"), "channel": channel, "executable": found}
+            return {
+                "ok": False,
+                "package": pkg.get("package"),
+                "channel": channel,
+                "error": f"Browser channel {channel!r} not found on this machine.",
+            }
+        return check_playwright_available()
+
+
+class ChromeHostPlugin:
+    """Built-in `statement_fetch.hosts` plugin for installed Chrome with a dedicated persistent profile."""
+
+    id = "chrome"
+    _ALLOWED_KEYS = frozenset({"channel", "profile", "ephemeral", "headless", "executable_path"})
+
+    def validate_config(self, config: Mapping[str, str] | None = None) -> None:
+        cfg = dict(config or {})
+        unknown = sorted(set(cfg) - self._ALLOWED_KEYS)
+        if unknown:
+            raise ValueError(f"Unknown host option(s) for {self.id!r}: {', '.join(unknown)}")
+        for k in ("channel", "profile", "executable_path"):
+            if k in cfg and any(ord(c) < 32 for c in cfg[k]):
+                raise ValueError(f"Invalid control character in host option {k!r}.")
+        ephemeral = _parse_bool_opt(cfg["ephemeral"], key="ephemeral") if "ephemeral" in cfg else False
+        if ephemeral and (cfg.get("profile") or "").strip():
+            raise ValueError("Cannot combine host options ephemeral=true and profile=...")
+        if "headless" in cfg:
+            _parse_bool_opt(cfg["headless"], key="headless")
+
+    def create(self, config: Mapping[str, str] | None = None) -> ChromeProfileHost:
+        self.validate_config(config)
+        cfg = dict(config or {})
+        channel = (cfg.get("channel") or "chrome").strip() or "chrome"
+        profile_raw = (cfg.get("profile") or "").strip()
+        profile_dir = Path(profile_raw) if profile_raw else None
+        ephemeral = _parse_bool_opt(cfg["ephemeral"], key="ephemeral") if "ephemeral" in cfg else False
+        headless = _parse_bool_opt(cfg["headless"], key="headless") if "headless" in cfg else False
+        exe_path = (cfg.get("executable_path") or "").strip() or None
+        return ChromeProfileHost(
+            channel=channel,
+            profile_dir=profile_dir,
+            ephemeral=ephemeral,
+            headless=headless,
+            executable_path=exe_path,
+        )
+
+    def check_health(self, config: Mapping[str, str] | None = None) -> dict[str, Any]:
+        self.validate_config(config)
+        cfg = dict(config or {})
+        pkg = _check_playwright_package()
+        if not pkg.get("ok"):
+            return pkg
+        exe_raw = (cfg.get("executable_path") or "").strip()
+        channel = (cfg.get("channel") or "chrome").strip() or "chrome"
+        profile_raw = (cfg.get("profile") or "").strip()
+        ephemeral = _parse_bool_opt(cfg["ephemeral"], key="ephemeral") if "ephemeral" in cfg else False
+        profile_info = "(ephemeral)" if ephemeral else str(Path(profile_raw).expanduser() if profile_raw else default_chrome_profile_dir())
+        if exe_raw:
+            exe_ok = Path(exe_raw).is_file()
+            if exe_ok:
+                return {"ok": True, "package": pkg.get("package"), "executable": exe_raw, "profile": profile_info}
+            return {"ok": False, "package": pkg.get("package"), "error": f"Browser executable not found: {exe_raw}"}
+        found = _detect_system_chrome_channel(channel)
+        if found:
+            return {"ok": True, "package": pkg.get("package"), "channel": channel, "executable": found, "profile": profile_info}
+        return {
+            "ok": False,
+            "package": pkg.get("package"),
+            "channel": channel,
+            "error": f"Installed browser for channel {channel!r} not found. Install Chrome or pass --host-opt executable_path=...",
+        }
+
+
+class CdpChromeHostPlugin:
+    """Built-in `statement_fetch.hosts` plugin attaching to an already-running Chrome via CDP."""
+
+    id = "chrome-attach"
+    _ALLOWED_KEYS = frozenset({"cdp_url"})
+
+    def validate_config(self, config: Mapping[str, str] | None = None) -> None:
+        cfg = dict(config or {})
+        unknown = sorted(set(cfg) - self._ALLOWED_KEYS)
+        if unknown:
+            raise ValueError(f"Unknown host option(s) for {self.id!r}: {', '.join(unknown)}")
+        if "cdp_url" in cfg:
+            validate_cdp_url(cfg["cdp_url"])
+
+    def create(self, config: Mapping[str, str] | None = None) -> CdpChromeHost:
+        self.validate_config(config)
+        cfg = dict(config or {})
+        return CdpChromeHost(cdp_url=(cfg.get("cdp_url") or "").strip())
+
+    def check_health(self, config: Mapping[str, str] | None = None) -> dict[str, Any]:
+        self.validate_config(config)
+        cfg = dict(config or {})
+        pkg = _check_playwright_package()
+        if not pkg.get("ok"):
+            return pkg
+        raw_url = (cfg.get("cdp_url") or "").strip()
+        source = "explicit"
+        if raw_url:
+            endpoint = validate_cdp_url(raw_url)
+        else:
+            found = discover_chrome_cdp_url()
+            if found is None:
+                return {
+                    "ok": False,
+                    "package": pkg.get("package"),
+                    "error": f"No active Chrome DevToolsActivePort found. {_CHROME_REMOTE_DEBUG_HINT}",
+                }
+            endpoint, port_file = found
+            source = str(port_file)
+        if not _check_cdp_tcp_reachable(endpoint):
+            hint = (
+                "Enable WSL mirrored networking, run statement-fetch from Windows, or pass --host-opt cdp_url=..."
+                if _is_wsl() and source.startswith("/mnt/c/")
+                else _CHROME_REMOTE_DEBUG_HINT
+            )
+            return {
+                "ok": False,
+                "package": pkg.get("package"),
+                "cdp_url": endpoint,
+                "source": source,
+                "error": f"Chrome CDP endpoint {endpoint} is not reachable. {hint}",
+            }
+        return {
+            "ok": True,
+            "package": pkg.get("package"),
+            "cdp_url": endpoint,
+            "source": source,
+        }

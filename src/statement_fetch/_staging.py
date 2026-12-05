@@ -138,6 +138,7 @@ class Stage:
         self._artifacts: list[Artifact] = []
         self._skipped: list[dict[str, str]] = []
         self._errors: list[str] = []
+        self._coverage: dict[str, dict[str, Any]] = {}
 
     @property
     def artifacts(self) -> tuple[Artifact, ...]:
@@ -150,6 +151,10 @@ class Stage:
     @property
     def errors(self) -> tuple[str, ...]:
         return tuple(self._errors)
+
+    @property
+    def coverage(self) -> dict[str, dict[str, Any]]:
+        return {k: dict(v) for k, v in self._coverage.items()}
 
     def add(
         self,
@@ -367,14 +372,77 @@ class Stage:
     def error(self, message: str) -> None:
         self._errors.append(message)
 
+    def record_coverage(
+        self,
+        artifact_id: str,
+        *,
+        covered_from: str = "",
+        covered_to: str = "",
+        exhausted: bool = True,
+        truncated_reason: str = "",
+    ) -> None:
+        entry: dict[str, Any] = {
+            "covered_from": str(covered_from or ""),
+            "covered_to": str(covered_to or ""),
+            "exhausted": bool(exhausted),
+        }
+        if truncated_reason:
+            entry["truncated_reason"] = str(truncated_reason)
+        self._coverage[str(artifact_id)] = entry
+
+    def ensure_default_coverage(
+        self,
+        requested_artifacts: tuple[str, ...] | list[str],
+        period_start: date | None,
+        period_end: date | None,
+        *,
+        has_errors: bool = False,
+    ) -> None:
+        """Synthesize default coverage entries for any requested artifact not already recorded."""
+        if period_start is None or period_end is None:
+            return
+        cov_from = period_start.isoformat()
+        cov_to = period_end.isoformat()
+        for art_id in requested_artifacts:
+            key = str(art_id).strip()
+            if not key or key in self._coverage:
+                continue
+            self.record_coverage(
+                key,
+                covered_from=cov_from,
+                covered_to=cov_to,
+                exhausted=(not has_errors),
+                truncated_reason=("provider_error" if has_errors else ""),
+            )
+
     def write_manifest(
         self,
         *,
         timings_s: dict[str, float] | None = None,
         period_start: date | None = None,
         period_end: date | None = None,
+        requested_artifacts: tuple[str, ...] | list[str] | None = None,
     ) -> Path:
         manifest_path = self.root / "manifest.json"
+        if period_start is not None and period_end is not None:
+            default_arts: list[str] = []
+            if requested_artifacts is not None:
+                default_arts.extend(str(a) for a in requested_artifacts if str(a).strip())
+            else:
+                for art in self._artifacts:
+                    if art.artifact_id and art.artifact_id not in default_arts:
+                        default_arts.append(art.artifact_id)
+                for sk in self._skipped:
+                    aid = str(sk.get("artifact") or "").strip()
+                    if aid and aid not in default_arts:
+                        default_arts.append(aid)
+            if default_arts:
+                self.ensure_default_coverage(
+                    default_arts,
+                    period_start,
+                    period_end,
+                    has_errors=bool(self._errors),
+                )
         try:
             tool_version = importlib.metadata.version("statement-fetch")
         except importlib.metadata.PackageNotFoundError:
@@ -388,6 +456,7 @@ class Stage:
             "artifacts": [a.to_manifest_dict() for a in self._artifacts],
             "skipped": list(self._skipped),
             "errors": list(self._errors),
+            "coverage": dict(self.coverage),
             "timings_s": dict(timings_s or {}),
         }
         if period_start is not None:

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "statement-fetch"
-version = "0.5.1"
+version = "0.7.1"
 description = "Zero-LLM async fetcher, structural validator, and pluggable sink runner for statements, invoices, and documents from authenticated web portals."
 readme = "README.md"
 license = "MIT"
@@ -38,6 +38,11 @@ example-bank = "statement_fetch.providers.example_bank:ExampleBankProvider"
 
 [project.entry-points."statement_fetch.sinks"]
 dir = "statement_fetch.sinks.directory:DirectorySink"
+
+[project.entry-points."statement_fetch.hosts"]
+playwright = "statement_fetch._playwright:PlaywrightHostPlugin"
+chrome = "statement_fetch._playwright:ChromeHostPlugin"
+chrome-attach = "statement_fetch._playwright:CdpChromeHostPlugin"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/statement_fetch"]

@@ -2,6 +2,31 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.7.1] - 2026-12-05
+
+### Fixed
+- Tightened `_watch_post_login()` parameter annotations in `_runner.py` for strict `mypy>=1.14,<2` compatibility.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v0.7.0`.
+
+## [0.7.0] - 2026-12-05
+
+### Added
+- Pluggable browser host plugin contract (`HostPlugin` protocol and `statement_fetch.hosts` entry-point group) in `statement_fetch.api` and `PluginRegistry`.
+- Built-in `--host chrome` (`ChromeProfileHost`): launches installed Google Chrome/Edge with a dedicated `0o700` persistent profile (preserving browser extensions and trusted-device cookies, full browser-context + CDP `Fetch.enable` confinement, `no_viewport=True`, and `--disable-blink-features=AutomationControlled`), plus `statement-fetch host-setup chrome` for one-time extension setup.
+- Built-in `--host chrome-attach` (`CdpChromeHost`): attaches to an already-running Chrome via `DevToolsActivePort` auto-discovery or explicit loopback/TLS `--host-opt cdp_url=...`, with per-tab CDP `Fetch.enable` confinement, scoped `Browser.setDownloadBehavior` that leaves unrelated Chrome downloads untouched, and non-destructive tab-only teardown.
+- Host-aware `statement-fetch doctor --host <id>` and `--host` / `--host-opt KEY=VALUE` across `fetch`, `accounts`, and `doctor`.
+
+### Fixed
+- `NativePage.download()` now captures downloads triggered inside popup interstitial pages (`target="_blank"` wait pages) and automatically closes download-only popup tabs.
+- Fixed a CDP deadlock in `_install_host_guard()` on popup navigations and registered `Fetch.requestPaused` listeners before `Fetch.enable`.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v0.5.1`.
+
 ## [0.5.1] - 2026-12-05
 
 ### Changed

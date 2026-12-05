@@ -303,3 +303,174 @@ def test_playwright_cdp_host_guard_redirects_downloads_and_window_close():
         good_srv.server_close()
         evil_srv.shutdown()
         evil_srv.server_close()
+
+
+def _find_installed_chromium_executable(pw: Any) -> str:
+    exe = Path(pw.chromium.executable_path)
+    if exe.is_file():
+        return str(exe)
+    cache_dir = Path.home() / ".cache" / "ms-playwright"
+    if cache_dir.is_dir():
+        candidates = sorted(cache_dir.glob("chromium-*/chrome-linux*/chrome"))
+        if candidates:
+            return str(candidates[-1])
+    raise RuntimeError(f"Executable doesn't exist at {exe}")
+
+
+def test_chrome_profile_host_and_cdp_attach_real_chromium_e2e(tmp_path: Path):
+    """Real Chromium E2E for ChromeProfileHost (persistent 0o700 profile) and CdpChromeHost (DevToolsActivePort attach)."""
+    import os
+    import stat
+    import subprocess
+
+    from statement_fetch import _playwright
+
+    with demo.run_demo_server() as base_url:
+        provider = ExampleBankProvider(base_url=base_url)
+
+        async def _run(factory):
+            async with factory() as pw_probe:
+                exe = _find_installed_chromium_executable(pw_probe)
+
+            # 1. ChromeProfileHost with dedicated persistent 0o700 profile against demo portal
+            profile_dir = tmp_path / "chrome-prof"
+            prof_host = api.ChromeProfileHost(
+                channel=None,
+                executable_path=exe,
+                profile_dir=profile_dir,
+                headless=True,
+                playwright_factory=factory,
+            )
+            orig_open = prof_host.open
+            observed_webdriver: list[Any] = []
+
+            async def _open_and_login(url: str, *, allowed_hosts: tuple[str, ...]):
+                pg = await orig_open(url, allowed_hosts=allowed_hosts)
+                observed_webdriver.append(await pg.evaluate("() => navigator.webdriver"))
+                await pg.locator('[data-testid="login-button"]').first().click(timeout_ms=5_000)
+                await pg.wait_for_selector('[data-testid="dashboard-ready"]', timeout_ms=5_000)
+                return pg
+
+            prof_host.open = _open_and_login  # type: ignore[method-assign]
+            req = api.FetchRequest(
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 30),
+                artifacts=("csv", "pdf"),
+                login_timeout_s=15.0,
+            )
+            res = await api.run_async_fetch(provider, prof_host, req, stage_dir=tmp_path / "stage-chrome")
+            assert res.ok is True, f"ChromeProfileHost fetch failed: {res.status}: {res.errors}"
+            assert observed_webdriver == [False], f"Expected navigator.webdriver=False, got {observed_webdriver}"
+            assert len(res.artifacts) == 2
+            assert profile_dir.is_dir()
+            if os.name != "nt":
+                assert stat.S_IMODE(profile_dir.stat().st_mode) == 0o700
+
+            # 2. CdpChromeHost attaching to an external Chromium via DevToolsActivePort
+            ext_profile = tmp_path / "ext-chrome"
+            ext_profile.mkdir()
+            proc = subprocess.Popen(
+                [
+                    exe,
+                    f"--user-data-dir={ext_profile}",
+                    "--remote-debugging-port=0",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--headless=new",
+                    "about:blank",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                dap = ext_profile / "DevToolsActivePort"
+                for _ in range(120):
+                    if dap.is_file() and dap.stat().st_size > 0:
+                        break
+                    await asyncio.sleep(0.05)
+                assert dap.is_file(), "External Chromium did not write DevToolsActivePort"
+                ws_url = _playwright.parse_devtools_active_port(dap)
+
+                cdp_host = api.CdpChromeHost(cdp_url=ws_url, playwright_factory=factory)
+                orig_cdp_open = cdp_host.open
+
+                async def _cdp_open_and_login(url: str, *, allowed_hosts: tuple[str, ...]):
+                    pg = await orig_cdp_open(url, allowed_hosts=allowed_hosts)
+                    await pg.show_tab()
+                    await pg.locator('[data-testid="login-button"]').first().click(timeout_ms=5_000)
+                    await pg.wait_for_selector('[data-testid="dashboard-ready"]', timeout_ms=5_000)
+                    return pg
+
+                cdp_host.open = _cdp_open_and_login  # type: ignore[method-assign]
+                res2 = await api.run_async_fetch(provider, cdp_host, req, stage_dir=tmp_path / "stage-cdp")
+                assert res2.ok is True, f"CdpChromeHost fetch failed: {res2.status}: {res2.errors}"
+                assert len(res2.artifacts) == 2
+
+                # External Chromium must still be running after CdpChromeHost.close()
+                await asyncio.sleep(0.2)
+                assert proc.poll() is None, "CdpChromeHost.close() terminated external Chrome!"
+            finally:
+                proc.terminate()
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=3)
+                if proc.poll() is None:
+                    proc.kill()
+
+        _run_with_available_browser(_run)
+
+
+def test_native_page_popup_interstitial_download_captured_and_popup_closed(tmp_path: Path):
+    """Real Chromium E2E: target=_blank HTML wait page that triggers a PDF download is captured & popup closed."""
+
+    class _InterstitialHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/wait.jsp":
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(
+                    b"<html><body>Generating PDF...<script>setTimeout(() => { location.href = '/report.pdf'; }, 100);</script></body></html>"
+                )
+                return
+            if self.path == "/report.pdf":
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/pdf")
+                self.send_header("Content-Disposition", 'attachment; filename="interstitial.pdf"')
+                self.end_headers()
+                self.wfile.write(demo.DEMO_PDF)
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b'<html><body><a id="pop-wait" target="_blank" href="/wait.jsp">Export</a></body></html>')
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _InterstitialHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    async def _run(factory):
+        async with factory() as pw_probe:
+            exe = _find_installed_chromium_executable(pw_probe)
+        async with api.ChromeProfileHost(
+            channel=None,
+            executable_path=exe,
+            profile_dir=tmp_path / "pop-prof",
+            headless=True,
+            playwright_factory=factory,
+        ) as host:
+            pg = await host.open(f"http://127.0.0.1:{port}/", allowed_hosts=("127.0.0.1",))
+            saved = await pg.download(api.Click("#pop-wait"), suffixes=(".pdf",), timeout_s=8.0)
+            assert saved.is_file() and saved.read_bytes() == demo.DEMO_PDF
+            assert host._ctx is not None
+            assert len(host._ctx.pages) == 1, f"Expected download-only popup to close, left {len(host._ctx.pages)} pages"
+
+    try:
+        _run_with_available_browser(_run)
+    finally:
+        srv.shutdown()
+        srv.server_close()
