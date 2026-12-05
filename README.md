@@ -14,7 +14,7 @@ Zero-LLM-in-Bank async financial statement fetcher, structural validator, and pl
 Requires Python 3.11+:
 
 ```bash
-pip install "statement-fetch[playwright] @ git+https://github.com/benjamin-di/statement-fetch-oss@v0.4.1"
+pip install "statement-fetch[playwright]"
 playwright install chromium
 ```
 

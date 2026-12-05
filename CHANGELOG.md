@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.0] - 2026-12-05
+
+### Added
+- Automated PyPI Trusted Publishing workflow (`pypi.yml`) for release tags.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v0.4.1`.
+
 ## [0.4.1] - 2026-12-05
 
 ### Changed
