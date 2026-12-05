@@ -1,0 +1,41 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+## [0.4.1] - 2026-12-05
+
+### Changed
+- Finalized `API_VERSION = 1` public plugin surface (`statement_fetch.providers` and `statement_fetch.sinks`): removed host entry-point plugin surface from v1 (keeping `Host`/`Page`/`PlaywrightHost` for library callers and fakes), aligned `statement_fetch.__all__ == {"api", *api.__all__}`, removed internal helpers from `api.py`, and removed `AccountsRequest.with_ownership` and `PlaywrightHost(use_patchright=...)`.
+- Bound `allowed_hosts` directly onto `Page` in `Host.open()` and removed caller-supplied `allowed_hosts` from `Page.fetch_bytes()`.
+- `DirectorySink.deliver()` now pre-validates and SHA-256-verifies all planned artifacts before publishing any file (all-or-nothing integrity), writes immutable receipts atomically, and fails on invalid manifest entries or colliding non-files.
+
+### Added
+- Shared `ManifestArtifact` and `iter_verified_manifest_artifacts()` manifest verification helper in `statement_fetch.api` (rejects absolute paths and symlinks before `.resolve()`).
+- Declarative `Click.force` and `Click.nth` download trigger options.
+- Human-mode sink delivery summary and per-file error output for `statement-fetch fetch --upload`.
+- Strict `parse_provider_options()` unified across CLI and library runners, plus `ProviderSpec` and `resolve_provider_target` validation.
+
+### Fixed
+- All-invalid fetch runs now return `status="error"` (exit `1`) instead of `"partial"` (exit `4`) and do not invoke sinks.
+- `Stage.reuse_existing()` checks symlinks before `.resolve()`, deduplicates repeated calls, and unlinks invalid prior files so `--skip-existing` can recover cleanly; `Stage.add()` preserves file extensions on `.part` temp paths.
+- `PlaywrightHost.close()` cancels guard tasks and guarantees `sf-pw-dl-*` cleanup via `try/finally` even on cancellation/timeout; `NativePage.download()` sanitizes `suggested_filename`; non-CDP 307/308 redirects track method across hops.
+- `allowed_document` rejects empty userinfo and malformed IPv6 URLs without raising; CLI reports saved auto `stage_dir` on Ctrl-C and rejects `--sink-dir`/`--sink-opt` without `--upload` or `--skip-existing` without `--output-dir`.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v0.3.0`.
+
+## [0.3.0] - 2026-12-04
+
+### Added
+- `ProviderSpec.to_dict()` for JSON-serializable capability discovery (also surfaced in `statement-fetch providers --json`).
+- Bounded `validate_zip()` validator (entry count cap, uncompressed size cap, and path-traversal rejection) exported via `statement_fetch.api`.
+- Opt-in allowed-host `page.fetch_bytes(..., same_origin_only=False)` (fail-closed against the host's `allowed_hosts`, `mode: 'cors'`, `redirect: 'error'`, streaming `max_bytes` cap).
+
+## [0.2.0] - 2026-12-04
+
+### Added
+- Unified async `statement_fetch.api` (`API_VERSION = 1`) plugin contract for `Provider` and `Sink` entry points (`statement_fetch.providers`, `statement_fetch.sinks`).
+- Default local Playwright/Chromium browser host with a per-run `0700` download directory and combined context-route + Chromium CDP `Fetch` top-level host and multi-hop redirect confinement.
+- Bundled zero-dependency loopback demo portal (`python -m statement_fetch.demo`) and `example-bank` provider + `dir` sink for offline end-to-end testing.
+- Isolated `0600` atomic staging (`manifest.json`) with single-pass SHA-256 verification and immutable per-run `dir` sink receipts (`manifest-<run_id>--<provider>.json`).

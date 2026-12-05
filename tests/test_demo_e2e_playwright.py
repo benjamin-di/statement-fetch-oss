@@ -1,0 +1,305 @@
+"""Real Playwright/Chromium end-to-end tests against the bundled loopback demo portal and CDP host guard."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import threading
+from datetime import date
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from statement_fetch import api, demo
+from statement_fetch.providers.example_bank import ExampleBankProvider
+from statement_fetch.sinks.directory import DirectorySink
+
+
+def _browser_factories() -> list[tuple[str, Any]]:
+    """Return available async_playwright factories in preference order (playwright, then patchright)."""
+    found: list[tuple[str, Any]] = []
+    try:
+        from playwright.async_api import async_playwright as pw_factory
+
+        found.append(("playwright", pw_factory))
+    except ImportError:
+        pass
+    try:
+        from patchright.async_api import async_playwright as pr_factory
+
+        found.append(("patchright", pr_factory))
+    except ImportError:
+        pass
+    return found
+
+
+def _run_with_available_browser(coro_fn):
+    factories = _browser_factories()
+    if not factories:
+        pytest.skip("neither playwright nor patchright is installed")
+    last_missing: str | None = None
+    for _name, factory in factories:
+        try:
+            return asyncio.run(coro_fn(factory))
+        except Exception as exc:
+            msg = str(exc)
+            if any(m in msg for m in ("Executable doesn't exist", "browserType.launch", "BrowserType.launch")):
+                last_missing = msg
+                continue
+            raise
+    pytest.skip(f"Chromium binary unavailable in test environment: {last_missing}")
+
+
+def test_example_bank_real_playwright_against_demo_portal(tmp_path: Path):
+    """Run ExampleBankProvider against the real loopback HTTP demo server."""
+    with demo.run_demo_server() as base_url:
+        provider = ExampleBankProvider(base_url=base_url)
+
+        async def _auto_login_and_fetch(factory):
+            host = api.PlaywrightHost(headless=True, playwright_factory=factory)
+            orig_open = host.open
+
+            async def _open_and_click_login(url: str, *, allowed_hosts: tuple[str, ...]):
+                pg = await orig_open(url, allowed_hosts=allowed_hosts)
+                await pg.locator('[data-testid="login-button"]').first().click(timeout_ms=5_000)
+                await pg.wait_for_selector('[data-testid="dashboard-ready"]', timeout_ms=5_000)
+                return pg
+
+            host.open = _open_and_click_login  # type: ignore[method-assign]
+            req = api.FetchRequest(
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 30),
+                artifacts=("csv", "pdf"),
+                login_timeout_s=15.0,
+            )
+            res = await api.run_async_fetch(provider, host, req, stage_dir=tmp_path / "stage")
+            if res.status == "error" and any(
+                any(m in e for m in ("Executable doesn't exist", "browserType.launch", "BrowserType.launch"))
+                for e in res.errors
+            ):
+                raise RuntimeError(res.errors[0])
+            return res
+
+        result = _run_with_available_browser(_auto_login_and_fetch)
+        assert result.ok is True, f"Expected ok fetch, got {result.status}: {result.errors}"
+        assert len(result.artifacts) == 2
+        assert result.manifest_path is not None
+
+        export_dir = tmp_path / "export"
+        sres = DirectorySink().deliver(result.manifest_path, config={"dir": str(export_dir)})
+        assert sres.ok is True
+        assert len(sres.delivered) == 2
+        assert Path(sres.details["manifest_path"]).is_file()
+
+
+def test_playwright_cdp_host_guard_redirects_downloads_and_window_close():
+    """Real Chromium test: CDP Fetch blocks single/multi-hop/POST 3xx to disallowed hosts, preserves goto & 302 downloads, detects close."""
+    disallowed_hits: list[str] = []
+
+    class _DisallowedHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/cors-doc.pdf":
+                origin = self.headers.get("Origin") or ""
+                self.send_response(HTTPStatus.OK)
+                if origin:
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Access-Control-Allow-Credentials", "true")
+                    self.send_header("Access-Control-Expose-Headers", "Content-Disposition")
+                self.send_header("Content-Type", "application/pdf")
+                self.send_header("Content-Disposition", 'attachment; filename="cors-doc.pdf"')
+                self.end_headers()
+                self.wfile.write(demo.DEMO_PDF)
+                return
+            disallowed_hits.append(f"GET {self.path}")
+            self.send_response(HTTPStatus.OK)
+            self.end_headers()
+            self.wfile.write(b"landed on disallowed")
+
+        def do_POST(self):
+            disallowed_hits.append(f"POST {self.path}")
+            self.send_response(HTTPStatus.OK)
+            self.end_headers()
+            self.wfile.write(b"post landed on disallowed")
+
+    evil_srv = ThreadingHTTPServer(("localhost", 0), _DisallowedHandler)
+    evil_port = evil_srv.server_address[1]
+    threading.Thread(target=evil_srv.serve_forever, daemon=True).start()
+
+    class _AllowedHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/redir":
+                self.send_response(HTTPStatus.FOUND)
+                self.send_header("Location", f"http://localhost:{evil_port}/single-hop")
+                self.end_headers()
+                return
+            if self.path == "/hop1":
+                self.send_response(HTTPStatus.FOUND)
+                self.send_header("Location", "/hop2")
+                self.end_headers()
+                return
+            if self.path == "/hop2":
+                self.send_response(HTTPStatus.FOUND)
+                self.send_header("Location", f"http://localhost:{evil_port}/multi-hop")
+                self.end_headers()
+                return
+            if self.path == "/hop307-1":
+                self.send_response(HTTPStatus.TEMPORARY_REDIRECT)
+                self.send_header("Location", "/hop307-2")
+                self.end_headers()
+                return
+            if self.path == "/hop307-2":
+                self.send_response(HTTPStatus.TEMPORARY_REDIRECT)
+                self.send_header("Location", f"http://localhost:{evil_port}/multi-hop-307")
+                self.end_headers()
+                return
+            if self.path == "/dl-redir":
+                self.send_response(HTTPStatus.FOUND)
+                self.send_header("Location", "/doc.pdf")
+                self.end_headers()
+                return
+            if self.path == "/doc.pdf":
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/pdf")
+                self.send_header("Content-Disposition", 'attachment; filename="doc.pdf"')
+                self.end_headers()
+                self.wfile.write(demo.DEMO_PDF)
+                return
+            if self.path == "/ok-redir":
+                self.send_response(HTTPStatus.FOUND)
+                self.send_header("Location", "/dashboard")
+                self.end_headers()
+                return
+            if self.path == "/dashboard":
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(
+                    (
+                        "<html><body><div id='dash'>ok</div>"
+                        "<a id='dl-link' href='/dl-redir'>Download</a>"
+                        "<a id='pop-dl' target='_blank' href='/doc.pdf'>PopDl</a>"
+                        "<a id='pop-dl-redir' target='_blank' href='/dl-redir'>PopDlRedir</a>"
+                        f"<a id='pop-evil' target='_blank' href='http://localhost:{evil_port}/popup-direct'>PopEvil</a>"
+                        "<a id='pop-redir' target='_blank' href='/redir'>PopRedir</a>"
+                        "<a id='pop-hop' target='_blank' rel='noopener' href='/hop1'>PopHop</a>"
+                        "</body></html>"
+                    ).encode("utf-8")
+                )
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(
+                b"<html><body><form id='f' method='POST' action='/post-redir-evil'><button id='go' type='submit'>Go</button></form></body></html>"
+            )
+
+        def do_POST(self):
+            if self.path == "/post-redir-evil":
+                self.send_response(HTTPStatus.FOUND)
+                self.send_header("Location", f"http://localhost:{evil_port}/post-landed")
+                self.end_headers()
+                return
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+    good_srv = ThreadingHTTPServer(("127.0.0.1", 0), _AllowedHandler)
+    good_port = good_srv.server_address[1]
+    threading.Thread(target=good_srv.serve_forever, daemon=True).start()
+
+    async def _run(factory):
+        async with api.PlaywrightHost(headless=True, playwright_factory=factory) as host:
+            pg = await host.open(f"http://127.0.0.1:{good_port}/", allowed_hosts=("127.0.0.1",))
+            # 1. Single-hop 302 -> disallowed
+            with pytest.raises(Exception):  # noqa: B017 - Playwright raises driver-specific Error on aborted redirect
+                await pg.goto(f"http://127.0.0.1:{good_port}/redir", timeout_ms=5_000)
+            assert disallowed_hits == [], f"Single-hop 302 hit disallowed host: {disallowed_hits}"
+
+            # 2. Multi-hop 302 (allowed -> allowed -> disallowed)
+            with contextlib.suppress(Exception):
+                await pg.goto(f"http://127.0.0.1:{good_port}/hop1", timeout_ms=5_000)
+            await asyncio.sleep(0.3)
+            assert disallowed_hits == [], f"Multi-hop 302 hit disallowed host: {disallowed_hits}"
+            assert "localhost" not in await pg.url()
+
+            # 2b. Multi-hop 307 (allowed -> allowed -> disallowed)
+            with contextlib.suppress(Exception):
+                await pg.goto(f"http://127.0.0.1:{good_port}/hop307-1", timeout_ms=5_000)
+            await asyncio.sleep(0.3)
+            assert disallowed_hits == [], f"Multi-hop 307 hit disallowed host: {disallowed_hits}"
+            assert "localhost" not in await pg.url()
+
+            # 3. POST -> 302 disallowed
+            await pg.goto(f"http://127.0.0.1:{good_port}/", timeout_ms=5_000)
+            await pg.locator("#go").first().click(timeout_ms=3_000)
+            await asyncio.sleep(0.3)
+            assert disallowed_hits == [], f"POST 302 hit disallowed host: {disallowed_hits}"
+            assert "localhost" not in await pg.url()
+
+            # 4. Allowed 302 -> /dashboard lands IMMEDIATELY without sleeping, and 302-to-download keeps dashboard alive!
+            await pg.goto(f"http://127.0.0.1:{good_port}/ok-redir", timeout_ms=5_000)
+            assert (await pg.url()).endswith("/dashboard")
+            assert await pg.locator("#dash").count() == 1
+
+            dl_path = await pg.download(api.Click("#dl-link"), suffixes=(".pdf",), timeout_s=10.0)
+            assert dl_path.read_bytes() == demo.DEMO_PDF
+            assert await pg.locator("#dash").count() == 1, "302-to-download must not destroy the dashboard page"
+
+            # 4-pop-dl. target="_blank" direct & 302 attachment downloads keep dashboard alive
+            pop_dl = await pg.download(api.Click("#pop-dl"), suffixes=(".pdf",), timeout_s=10.0)
+            assert pop_dl.read_bytes() == demo.DEMO_PDF
+            pop_dl_redir = await pg.download(api.Click("#pop-dl-redir"), suffixes=(".pdf",), timeout_s=10.0)
+            assert pop_dl_redir.read_bytes() == demo.DEMO_PDF
+            assert await pg.locator("#dash").count() == 1
+
+            # 4a. target="_blank" popup: direct disallowed, single-hop 302 disallowed, AND multi-hop 302 disallowed
+            await pg.locator("#pop-evil").first().click(timeout_ms=3_000)
+            await pg.locator("#pop-redir").first().click(timeout_ms=3_000)
+            await pg.locator("#pop-hop").first().click(timeout_ms=3_000)
+            await asyncio.sleep(0.5)
+            assert disallowed_hits == [], f"Popup hit disallowed host: {disallowed_hits}"
+
+            # 4b. Page.fetch_bytes same-origin (absolute-path AND relative-path) vs redirect + streaming max_bytes cap + host-bound CORS
+            raw_pdf, disp = await pg.fetch_bytes("/doc.pdf")
+            assert raw_pdf == demo.DEMO_PDF and "doc.pdf" in disp
+            raw_rel, _ = await pg.fetch_bytes("doc.pdf")
+            assert raw_rel == demo.DEMO_PDF
+            # Host was opened with allowed_hosts=("127.0.0.1",): cross-origin localhost is blocked even with same_origin_only=False
+            with pytest.raises(ValueError):
+                await pg.fetch_bytes(f"http://localhost:{evil_port}/cors-doc.pdf", same_origin_only=False)
+            with pytest.raises(RuntimeError):
+                await pg.fetch_bytes("/redir")
+            with pytest.raises(RuntimeError):
+                await pg.fetch_bytes("/doc.pdf", max_bytes=4)
+
+            # 5. Closing the page raises WindowClosedError immediately on both Page and Locator
+            await pg._page.close()
+            with pytest.raises(api.WindowClosedError):
+                await pg.url()
+            with pytest.raises(api.WindowClosedError):
+                await pg.locator("#dash").first().count()
+
+        # 6. Host opened with ("127.0.0.1", "localhost") allows opt-in CORS fetch to localhost, while same_origin_only=True still blocks it
+        async with api.PlaywrightHost(headless=True, playwright_factory=factory) as cors_host:
+            pg2 = await cors_host.open(f"http://127.0.0.1:{good_port}/dashboard", allowed_hosts=("127.0.0.1", "localhost"))
+            with pytest.raises(RuntimeError):
+                await pg2.fetch_bytes(f"http://localhost:{evil_port}/cors-doc.pdf")
+            cors_pdf, cors_disp = await pg2.fetch_bytes(
+                f"http://localhost:{evil_port}/cors-doc.pdf",
+                same_origin_only=False,
+            )
+            assert cors_pdf == demo.DEMO_PDF and "cors-doc.pdf" in cors_disp
+
+    try:
+        _run_with_available_browser(_run)
+    finally:
+        good_srv.shutdown()
+        good_srv.server_close()
+        evil_srv.shutdown()
+        evil_srv.server_close()

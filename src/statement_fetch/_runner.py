@@ -1,0 +1,538 @@
+"""Async session orchestration, same-origin streaming fetch, and request validation."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import json
+import logging
+import math
+import shutil
+import time
+from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlsplit
+
+from ._contracts import (
+    AccountInfo,
+    AccountsProvider,
+    AccountsRequest,
+    FetchRequest,
+    FetchResult,
+    Host,
+    LoginTimeoutError,
+    Page,
+    Provider,
+    ProviderSpec,
+    TargetResolvingProvider,
+    WindowClosedError,
+    allowed_document_url,
+    is_valid_host,
+)
+from ._staging import Stage
+
+log = logging.getLogger("statement-fetch.runner")
+
+WATCH_EVERY = 0.5
+
+_BOOL_TRUE = frozenset({"1", "true", "yes", "on"})
+_BOOL_FALSE = frozenset({"0", "false", "no", "off"})
+
+
+def allowed_document(url: str, *, hosts: tuple[str, ...]) -> bool:
+    """Allow only HTTPS (or loopback HTTP for local fixtures) on `hosts`, plus internal blank/data/blob URLs.
+
+    Matches exact hostnames or subdomains of entries in `hosts` (ports are not pinned).
+    """
+    return allowed_document_url(url, hosts=hosts)
+
+
+def parse_provider_options(
+    raw_options: Mapping[str, Any] | Iterable[str] | None,
+    spec: ProviderSpec,
+) -> dict[str, Any]:
+    """Parse, default-fill, and strictly validate provider options from CLI `KEY=VALUE` pairs or a mapping."""
+    opts: dict[str, Any] = {o.name: o.default for o in spec.options}
+    by_name = {o.name: o for o in spec.options}
+    if not raw_options:
+        return opts
+
+    pairs: list[tuple[str, Any]] = []
+    if isinstance(raw_options, Mapping):
+        for k, v in raw_options.items():
+            if not isinstance(k, str):
+                raise ValueError(f"Option name must be str, got {k!r}")
+            pairs.append((k.strip(), v))
+    else:
+        for raw in raw_options:
+            if "=" not in raw:
+                raise ValueError(f"Invalid --opt {raw!r}; expected KEY=VALUE.")
+            k, v = raw.split("=", 1)
+            pairs.append((k.strip(), v))
+
+    for key, val in pairs:
+        if key not in by_name:
+            raise ValueError(f"Unknown option {key!r} for provider {spec.id!r}.")
+        ospec = by_name[key]
+        if val is None:
+            continue
+        if ospec.type == "bool":
+            if isinstance(val, bool):
+                opts[key] = val
+            elif isinstance(val, str):
+                low = val.strip().lower()
+                if low in _BOOL_TRUE:
+                    opts[key] = True
+                elif low in _BOOL_FALSE:
+                    opts[key] = False
+                else:
+                    raise ValueError(f"Invalid bool value {val!r} for option {key!r}; expected true/false.")
+            else:
+                raise ValueError(f"Invalid bool value {val!r} for option {key!r}.")
+        elif ospec.type == "int":
+            if isinstance(val, bool):
+                raise ValueError(f"Invalid int value {val!r} for option {key!r}.")
+            if isinstance(val, int):
+                opts[key] = val
+            elif isinstance(val, str):
+                try:
+                    opts[key] = int(val.strip())
+                except ValueError as exc:
+                    raise ValueError(f"Invalid int value {val!r} for option {key!r}.") from exc
+            else:
+                raise ValueError(f"Invalid int value {val!r} for option {key!r}.")
+        else:
+            if isinstance(val, bool) and ospec.choices and ("true" if val else "false") in ospec.choices:
+                val = "true" if val else "false"
+            if not isinstance(val, str):
+                raise ValueError(f"Invalid str value {val!r} for option {key!r}.")
+            if ospec.choices and val not in ospec.choices:
+                raise ValueError(
+                    f"Invalid option {key!r}={val!r} for provider {spec.id!r}; "
+                    f"allowed: {', '.join(ospec.choices)}"
+                )
+            opts[key] = val
+    return opts
+
+
+async def fetch_same_origin_bytes(
+    page: Page,
+    url: str,
+    *,
+    allowed_hosts: tuple[str, ...] = (),
+    same_origin_only: bool = True,
+    timeout_s: float = 45.0,
+    max_bytes: int = 32 * 1024 * 1024,
+) -> tuple[bytes, str]:
+    """Fetch an authenticated document via `fetch(url, {credentials:'include', redirect:'error'})`.
+
+    By default (`same_origin_only=True`), validates `target.origin === window.location.origin` and
+    uses `mode: 'same-origin'`. When `same_origin_only=False`, requires non-empty `allowed_hosts`
+    (fail-closed), validates HTTPS/loopback + `allowed_hosts` in both Python and browser JS, and
+    uses `mode: 'cors'`. Always rejects redirects and enforces `max_bytes` while streaming chunks.
+    """
+    cleaned = (url or "").strip()
+    if not cleaned or "\\" in cleaned or any(ord(c) < 32 for c in cleaned):
+        raise ValueError(f"Invalid URL for authenticated fetch: {url!r}")
+    if cleaned.startswith("//"):
+        raise ValueError(f"Refused protocol-relative credentialed fetch to {cleaned!r}")
+    if not same_origin_only and not allowed_hosts:
+        raise ValueError("same_origin_only=False requires non-empty allowed_hosts")
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"Invalid URL for authenticated fetch: {url!r}") from exc
+    if allowed_hosts and parsed.scheme:
+        if not allowed_document(cleaned, hosts=allowed_hosts):
+            raise ValueError(f"Refused credentialed fetch to disallowed URL {cleaned!r} (allowed: {allowed_hosts})")
+
+    allowed_js = json.dumps([h.lower().strip(".") for h in allowed_hosts])
+    same_origin_js = "true" if same_origin_only else "false"
+    fetch_mode = "same-origin" if same_origin_only else "cors"
+    expr = f"""async (href) => {{
+      const maxBytes = {int(max_bytes)};
+      const allowedHosts = {allowed_js};
+      const sameOriginOnly = {same_origin_js};
+      const target = new URL(href, window.location.href);
+      if (target.username || target.password) {{
+        return {{ ok: false, status: 'userinfo_not_allowed' }};
+      }}
+      const h = (target.hostname || '').toLowerCase().replace(/^\\[|\\]$/g, '').replace(/\\.$/, '');
+      const isLoopback = (h === '127.0.0.1' || h === 'localhost' || h === '::1');
+      if (target.protocol !== 'https:' && !(target.protocol === 'http:' && isLoopback)) {{
+        return {{ ok: false, status: 'scheme_not_allowed' }};
+      }}
+      if (sameOriginOnly && target.origin !== window.location.origin) {{
+        return {{ ok: false, status: 'cross_origin' }};
+      }}
+      if (allowedHosts.length > 0) {{
+        const okHost = allowedHosts.some(a => h === a || (!isLoopback && h.endsWith('.' + a)));
+        if (!okHost) {{
+          return {{ ok: false, status: 'host_not_allowed' }};
+        }}
+      }}
+      href = target.href;
+      let resp;
+      try {{
+        resp = await fetch(href, {{ credentials: 'include', mode: '{fetch_mode}', redirect: 'error' }});
+      }} catch (err) {{
+        return {{ ok: false, status: 'fetch_error', error: String(err) }};
+      }}
+      if (!resp.ok) return {{ ok: false, status: resp.status }};
+      const cl = Number(resp.headers.get('content-length') || 0);
+      if (cl > maxBytes) {{
+        try {{ await resp.body?.cancel(); }} catch (_e) {{}}
+        return {{ ok: false, status: 'too_large', size: cl }};
+      }}
+      let bytes;
+      if (resp.body && typeof resp.body.getReader === 'function') {{
+        const reader = resp.body.getReader();
+        const chunks = [];
+        let total = 0;
+        while (true) {{
+          const {{ done, value }} = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > maxBytes) {{
+            try {{ await reader.cancel(); }} catch (_e) {{}}
+            return {{ ok: false, status: 'too_large', size: total }};
+          }}
+          chunks.push(value);
+        }}
+        bytes = new Uint8Array(total);
+        let offset = 0;
+        for (const c of chunks) {{
+          bytes.set(c, offset);
+          offset += c.byteLength;
+        }}
+      }} else {{
+        const buf = await resp.arrayBuffer();
+        if (buf.byteLength > maxBytes) {{
+          return {{ ok: false, status: 'too_large', size: buf.byteLength }};
+        }}
+        bytes = new Uint8Array(buf);
+      }}
+      let bin = '';
+      const step = 0x8000;
+      for (let i = 0; i < bytes.length; i += step) {{
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+      }}
+      return {{ ok: true, status: resp.status, disp: resp.headers.get('content-disposition') || '', b64: btoa(bin) }};
+    }}"""
+    res = await page.evaluate(expr, cleaned, timeout_s=timeout_s)
+    if not isinstance(res, dict) or not res.get("ok"):
+        status = res.get("status") if isinstance(res, dict) else "unknown"
+        detail = f": {res['error']}" if isinstance(res, dict) and res.get("error") else ""
+        raise RuntimeError(f"Same-origin fetch failed for {cleaned!r} (HTTP {status}{detail})")
+    raw = base64.b64decode(str(res.get("b64") or ""))
+    if not raw:
+        raise RuntimeError(f"Same-origin fetch returned empty body for {cleaned!r}")
+    return raw, str(res.get("disp") or "")
+
+
+def _validate_login_timeout(login_timeout_s: float) -> float:
+    try:
+        val = float(login_timeout_s)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid login_timeout_s: {login_timeout_s!r}") from exc
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"login_timeout_s must be a finite positive number, got {login_timeout_s!r}")
+    return val
+
+
+def validate_fetch_request(provider: Provider, req: FetchRequest) -> tuple[str, ...]:
+    """Validate and resolve requested artifacts, period, timeout, options, and account filters before opening a browser."""
+    spec = provider.spec
+    if req.period_start > req.period_end:
+        raise ValueError(
+            f"period_start ({req.period_start.isoformat()}) must be on or before period_end ({req.period_end.isoformat()})."
+        )
+    _validate_login_timeout(req.login_timeout_s)
+    resolved = spec.resolve_artifacts(req.artifacts)
+    if req.accounts and not spec.supports_accounts:
+        raise ValueError(f"Provider {spec.id!r} does not support --accounts filtering.")
+    parse_provider_options(req.options, spec)
+    return resolved
+
+
+def resolve_provider_target(provider: Provider, req: FetchRequest | AccountsRequest) -> tuple[str, tuple[str, ...]]:
+    """Resolve and validate `(login_url, allowed_hosts)` honoring `TargetResolvingProvider.resolve_target` when present."""
+    if isinstance(provider, TargetResolvingProvider):
+        login_url, allowed_hosts = provider.resolve_target(req)
+    else:
+        login_url, allowed_hosts = provider.spec.login_url, provider.spec.allowed_hosts
+    hosts = tuple(allowed_hosts)
+    if not hosts:
+        raise ValueError(f"Provider {provider.spec.id!r} resolved empty allowed_hosts.")
+    for h in hosts:
+        if not is_valid_host(h):
+            raise ValueError(f"Provider {provider.spec.id!r} resolved invalid allowed_host: {h!r}")
+    if not login_url or login_url.startswith(("about:", "data:", "blob:")) or not allowed_document_url(login_url, hosts=hosts):
+        raise ValueError(f"Provider {provider.spec.id!r} resolved disallowed login_url {login_url!r} for hosts {hosts!r}")
+    return login_url, hosts
+
+
+async def run_authenticated_session(
+    provider: Provider,
+    host: Host,
+    *,
+    login_url: str,
+    allowed_hosts: tuple[str, ...],
+    login_timeout_s: float,
+    action: Callable[[Page, dict[str, float]], Any],
+    timings: dict[str, float] | None = None,
+    on_stage: Callable[[str], None] | None = None,
+    on_live_view: Callable[[str], None] | None = None,
+    poll_interval: float = WATCH_EVERY,
+) -> Any:
+    """Single authenticated browser session lifecycle shared by `fetch` and `accounts`."""
+    valid_timeout = _validate_login_timeout(login_timeout_s)
+    timing_buf = timings if timings is not None else {}
+    page: Page | None = None
+    logged_in = False
+
+    def _emit_stage(name: str) -> None:
+        if on_stage is not None:
+            with contextlib.suppress(Exception):
+                on_stage(name)
+
+    try:
+        _emit_stage("opening")
+        t_open = time.monotonic()
+        page = await host.open(login_url, allowed_hosts=allowed_hosts)
+        timing_buf["open"] = round(time.monotonic() - t_open, 3)
+
+        lv_url = str(getattr(host, "live_view_url", "") or "").strip()
+        if lv_url and on_live_view is not None:
+            with contextlib.suppress(Exception):
+                on_live_view(lv_url)
+
+        _emit_stage("login_waiting")
+        t_login = time.monotonic()
+        deadline = t_login + max(0.5, valid_timeout)
+        last_poll_error: str = ""
+        warned_errors: set[str] = set()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timing_buf["login"] = round(time.monotonic() - t_login, 3)
+                suffix = f" (last is_logged_in error: {last_poll_error})" if last_poll_error else ""
+                raise LoginTimeoutError(f"Login timed out after {int(valid_timeout)}s{suffix}")
+            try:
+                if await asyncio.wait_for(provider.is_logged_in(page), timeout=min(15.0, remaining)):
+                    logged_in = True
+                    break
+            except (asyncio.CancelledError, WindowClosedError):
+                raise
+            except (asyncio.TimeoutError, Exception) as exc:
+                err_desc = f"{exc.__class__.__name__}: {exc}" if str(exc) else exc.__class__.__name__
+                last_poll_error = err_desc
+                if err_desc not in warned_errors:
+                    warned_errors.add(err_desc)
+                    log.warning("is_logged_in raised %s during login poll", err_desc)
+                else:
+                    log.debug("transient is_logged_in error during login poll: %s", exc)
+            await asyncio.sleep(min(poll_interval, max(0.05, deadline - time.monotonic())))
+        timing_buf["login"] = round(time.monotonic() - t_login, 3)
+
+        return await action(page, timing_buf)
+    finally:
+        try:
+            if logged_in and page is not None:
+                _emit_stage("logoff")
+                try:
+                    await asyncio.wait_for(provider.logoff(page), timeout=8.0)
+                except (asyncio.TimeoutError, Exception) as exc:
+                    log.debug("provider logoff ended with %s", exc)
+        finally:
+            try:
+                await asyncio.wait_for(host.close(), timeout=10.0)
+            except (asyncio.TimeoutError, Exception) as exc:
+                log.warning("host.close ended with %r", exc)
+
+
+async def run_async_accounts(
+    provider: AccountsProvider,
+    host: Host,
+    req: AccountsRequest,
+    *,
+    on_stage: Callable[[str], None] | None = None,
+    on_live_view: Callable[[str], None] | None = None,
+    poll_interval: float = WATCH_EVERY,
+) -> list[AccountInfo]:
+    """Run account discovery using the shared authenticated session lifecycle."""
+    if not provider.spec.supports_accounts or not isinstance(provider, AccountsProvider):
+        raise ValueError(f"Provider {provider.spec.id!r} does not support `accounts` discovery.")
+    _validate_login_timeout(req.login_timeout_s)
+    normalized_opts = parse_provider_options(req.options, provider.spec)
+    effective_req = AccountsRequest(
+        login_timeout_s=req.login_timeout_s,
+        options=normalized_opts,
+    )
+    login_url, allowed_hosts = resolve_provider_target(provider, effective_req)
+
+    async def _action(pg: Page, _timings: dict[str, float]) -> list[AccountInfo]:
+        return await provider.accounts(pg, effective_req)
+
+    return await run_authenticated_session(
+        provider,
+        host,
+        login_url=login_url,
+        allowed_hosts=allowed_hosts,
+        login_timeout_s=effective_req.login_timeout_s,
+        action=_action,
+        on_stage=on_stage,
+        on_live_view=on_live_view,
+        poll_interval=poll_interval,
+    )
+
+
+async def run_async_fetch(
+    provider: Provider,
+    host: Host,
+    req: FetchRequest,
+    *,
+    stage_dir: Path | None = None,
+    on_stage: Callable[[str], None] | None = None,
+    on_live_view: Callable[[str], None] | None = None,
+    poll_interval: float = WATCH_EVERY,
+) -> FetchResult:
+    """Single async fetch orchestration path built on `run_authenticated_session`."""
+    requested_artifacts = validate_fetch_request(provider, req)
+    normalized_opts = parse_provider_options(req.options, provider.spec)
+    effective_req = FetchRequest(
+        period_start=req.period_start,
+        period_end=req.period_end,
+        explicit_range=req.explicit_range,
+        artifacts=requested_artifacts,
+        accounts=req.accounts,
+        options=normalized_opts,
+        login_timeout_s=req.login_timeout_s,
+        skip_existing=req.skip_existing,
+    )
+    t0 = time.monotonic()
+    timings: dict[str, float] = {}
+    login_url, allowed_hosts = resolve_provider_target(provider, effective_req)
+    try:
+        stage = Stage(provider.spec.id, stage_dir=stage_dir, spec=provider.spec)
+    except Exception as exc:
+        timings["total"] = round(time.monotonic() - t0, 3)
+        return FetchResult(
+            provider=provider.spec.id,
+            status="error",
+            stage_dir=stage_dir,
+            manifest_path=None,
+            errors=(str(exc) or exc.__class__.__name__,),
+            timings_s=dict(timings),
+        )
+
+    def _emit_stage(name: str) -> None:
+        if on_stage is not None:
+            with contextlib.suppress(Exception):
+                on_stage(name)
+
+    async def _action(pg: Page, session_timings: dict[str, float]) -> FetchResult:
+        _emit_stage("downloading")
+        t_dl = time.monotonic()
+        await provider.fetch(pg, effective_req, stage)
+        session_timings["download"] = round(time.monotonic() - t_dl, 3)
+
+        _emit_stage("validating")
+        accounted = {a.artifact_id for a in stage.artifacts} | {s.get("artifact", "") for s in stage.skipped}
+        for req_art in requested_artifacts:
+            if req_art not in accounted:
+                stage.error(f"Requested artifact {req_art!r} was neither staged nor skipped by provider.")
+
+        session_timings["total"] = round(time.monotonic() - t0, 3)
+        manifest_path = stage.write_manifest(
+            timings_s=session_timings,
+            period_start=req.period_start,
+            period_end=req.period_end,
+        )
+        has_valid = any(a.valid for a in stage.artifacts)
+        if stage.errors and has_valid:
+            status: Literal["ok", "empty", "partial", "error"] = "partial"
+        elif stage.errors:
+            status = "error"
+        elif not stage.artifacts:
+            status = "empty"
+        else:
+            status = "ok"
+        return FetchResult(
+            provider=provider.spec.id,
+            status=status,
+            stage_dir=stage.root,
+            manifest_path=manifest_path,
+            artifacts=stage.artifacts,
+            skipped=stage.skipped,
+            errors=stage.errors,
+            timings_s=dict(session_timings),
+        )
+
+    try:
+        return await run_authenticated_session(
+            provider,
+            host,
+            login_url=login_url,
+            allowed_hosts=allowed_hosts,
+            login_timeout_s=effective_req.login_timeout_s,
+            action=_action,
+            timings=timings,
+            on_stage=on_stage,
+            on_live_view=on_live_view,
+            poll_interval=poll_interval,
+        )
+    except LoginTimeoutError as exc:
+        timings["total"] = round(time.monotonic() - t0, 3)
+        kept_dir: Path | None = stage.root
+        if stage.owns_dir and not stage.artifacts:
+            shutil.rmtree(stage.root, ignore_errors=True)
+            kept_dir = None
+        return FetchResult(
+            provider=provider.spec.id,
+            status="login_timeout",
+            stage_dir=kept_dir,
+            manifest_path=None,
+            errors=(str(exc) or f"Login timed out after {int(effective_req.login_timeout_s)}s",),
+            timings_s=dict(timings),
+        )
+    except asyncio.CancelledError:
+        timings["total"] = round(time.monotonic() - t0, 3)
+        if stage.artifacts:
+            stage.error("Cancelled during fetch.")
+            with contextlib.suppress(Exception):
+                stage.write_manifest(
+                    timings_s=timings,
+                    period_start=req.period_start,
+                    period_end=req.period_end,
+                )
+        elif stage.owns_dir:
+            shutil.rmtree(stage.root, ignore_errors=True)
+        raise
+    except Exception as exc:
+        stage.error(str(exc) or exc.__class__.__name__)
+        timings["total"] = round(time.monotonic() - t0, 3)
+        manifest_path = None
+        kept_dir = stage.root
+        if stage.artifacts:
+            with contextlib.suppress(Exception):
+                manifest_path = stage.write_manifest(
+                    timings_s=timings,
+                    period_start=req.period_start,
+                    period_end=req.period_end,
+                )
+        elif stage.owns_dir:
+            shutil.rmtree(stage.root, ignore_errors=True)
+            kept_dir = None
+        has_valid = any(a.valid for a in stage.artifacts)
+        return FetchResult(
+            provider=provider.spec.id,
+            status="partial" if has_valid else "error",
+            stage_dir=kept_dir,
+            manifest_path=manifest_path,
+            artifacts=stage.artifacts,
+            skipped=stage.skipped,
+            errors=stage.errors,
+            timings_s=dict(timings),
+        )

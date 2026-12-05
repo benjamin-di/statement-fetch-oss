@@ -1,0 +1,409 @@
+"""Atomic `0600` isolated staging, portable manifest I/O, and filename sanitization."""
+from __future__ import annotations
+
+import errno
+import hashlib
+import importlib.metadata
+import json
+import os
+import re
+import secrets
+import tempfile
+from collections.abc import Mapping
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any, BinaryIO
+
+from ._contracts import (
+    API_VERSION,
+    MANIFEST_SCHEMA_VERSION,
+    Artifact,
+    ProviderSpec,
+    ValidationResult,
+    ValidatorFn,
+)
+
+_SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,180}$")
+_RESERVED_STAGE_NAMES = frozenset({"manifest.json"})
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def open_private_exclusive(path: Path) -> BinaryIO:
+    """Create and open a new file atomically with `0o600` permissions from birth (no umask exposure window)."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        return os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def write_private_text_atomic(dest: Path, text: str) -> None:
+    """Atomically write UTF-8 text to `dest` via an exclusive `0o600` temp file."""
+    tmp = dest.parent / f".{dest.name}.{os.getpid()}.{secrets.token_hex(6)}.part"
+    try:
+        with open_private_exclusive(tmp) as wf:
+            wf.write(text.encode("utf-8"))
+        tmp.replace(dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def publish_exclusive_file(tmp: Path, dest: Path) -> None:
+    """Publish `tmp` to `dest` without overwriting an existing `dest`.
+
+    Uses `os.link(tmp, dest)` + unlink on POSIX filesystems that support hardlinks,
+    falling back to `O_CREAT|O_EXCL` copy (at `0o600`) on filesystems without hardlink
+    support (e.g. exFAT, SMB, FUSE). Raises `FileExistsError` if `dest` already exists.
+    """
+    try:
+        os.link(tmp, dest)
+        tmp.unlink(missing_ok=True)
+        return
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOTSUP, errno.EACCES):
+            raise
+    # Fallback for filesystems without hardlink support: exclusive create + stream copy.
+    try:
+        with tmp.open("rb") as rf, open_private_exclusive(dest) as wf:
+            while True:
+                chunk = rf.read(65536)
+                if not chunk:
+                    break
+                wf.write(chunk)
+    except FileExistsError:
+        raise
+    except BaseException:
+        dest.unlink(missing_ok=True)
+        raise
+    tmp.unlink(missing_ok=True)
+
+
+def sanitize_filename(name: str) -> str:
+    """Normalize a filename into a portable ASCII basename while preserving its extension."""
+    base = Path(name).name
+    if not base or base in (".", ".."):
+        raise ValueError(f"Unsafe staged filename: {name!r}")
+    p = Path(base)
+    raw_stem = p.stem if p.suffix else base
+    raw_ext = p.suffix.lower() if p.suffix else ""
+    clean_ext = re.sub(r"[^a-z0-9]", "", raw_ext.lstrip("."))
+    ext = f".{clean_ext[:16]}" if clean_ext else ""
+    clean_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_stem).strip("._-")
+    if not clean_stem:
+        digest = hashlib.sha256(base.encode("utf-8", errors="replace")).hexdigest()[:10]
+        clean_stem = f"artifact-{digest}"
+    max_stem = 180 - len(ext)
+    candidate = f"{clean_stem[:max_stem]}{ext}"
+    if candidate.lower() in _RESERVED_STAGE_NAMES or candidate.startswith(".manifest"):
+        raise ValueError(f"Reserved staged filename: {name!r}")
+    if not _SAFE_FILENAME_RE.fullmatch(candidate):
+        raise ValueError(f"Unsafe staged filename: {name!r}")
+    return candidate
+
+
+class Stage:
+    """Isolated per-run staging directory producing a portable, atomic `manifest.json`."""
+
+    def __init__(
+        self,
+        provider_id: str,
+        stage_dir: Path | None = None,
+        *,
+        spec: ProviderSpec | None = None,
+    ) -> None:
+        self.provider_id = provider_id
+        self.spec = spec
+        self.owns_dir = stage_dir is None
+        if stage_dir is None:
+            raw = Path(tempfile.mkdtemp(prefix=f"sf-{provider_id}-"))
+            os.chmod(raw, 0o700)
+            self.root = raw.resolve()
+        else:
+            stage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.root = stage_dir.resolve()
+        self._artifacts: list[Artifact] = []
+        self._skipped: list[dict[str, str]] = []
+        self._errors: list[str] = []
+
+    @property
+    def artifacts(self) -> tuple[Artifact, ...]:
+        return tuple(self._artifacts)
+
+    @property
+    def skipped(self) -> tuple[dict[str, str], ...]:
+        return tuple(self._skipped)
+
+    @property
+    def errors(self) -> tuple[str, ...]:
+        return tuple(self._errors)
+
+    def add(
+        self,
+        src: Path,
+        *,
+        artifact_id: str,
+        kind: str,
+        period: str,
+        filename: str | None = None,
+        currency: str = "",
+        meta: Mapping[str, str] | None = None,
+        validator: ValidatorFn | None = None,
+        move: bool = True,
+    ) -> Artifact:
+        raw_src = Path(src)
+        if raw_src.is_symlink():
+            raise ValueError(f"Refusing to stage symlink source: {src}")
+        src_path = raw_src.resolve()
+        if not src_path.is_file():
+            raise FileNotFoundError(f"Source artifact not found: {src}")
+        safe_name = sanitize_filename(filename or src_path.name)
+        dest = (self.root / safe_name).resolve()
+        if dest.parent != self.root:
+            raise ValueError(f"Staged path escapes stage root: {safe_name!r}")
+        if dest.exists():
+            raise FileExistsError(f"Staged artifact already exists (refusing overwrite): {safe_name!r}")
+
+        eff_validator = validator
+        if self.spec is not None:
+            amap = self.spec.artifact_map()
+            if artifact_id not in amap:
+                raise ValueError(f"Undeclared artifact_id {artifact_id!r} for provider {self.spec.id!r}")
+            if eff_validator is None:
+                eff_validator = amap[artifact_id].validator
+
+        # Single-pass atomic copy + SHA-256 into an exclusive 0o600 temp file preserving extension before validation.
+        tmp = self.root / f".part-{os.getpid()}-{secrets.token_hex(6)}-{safe_name}"
+        h = hashlib.sha256()
+        size_bytes = 0
+        try:
+            with src_path.open("rb") as rf, open_private_exclusive(tmp) as wf:
+                while True:
+                    chunk = rf.read(65536)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    wf.write(chunk)
+                    size_bytes += len(chunk)
+            val = eff_validator(tmp) if eff_validator is not None else ValidationResult(valid=size_bytes > 0)
+            publish_exclusive_file(tmp, dest)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+
+        if move and src_path != dest:
+            src_path.unlink(missing_ok=True)
+
+        art = Artifact(
+            artifact_id=artifact_id,
+            path=dest,
+            name=safe_name,
+            sha256=h.hexdigest(),
+            bytes=size_bytes,
+            provider=self.provider_id,
+            kind=kind,
+            period=period,
+            currency=currency or val.currency,
+            valid=val.valid,
+            error=val.error,
+            observed_start=val.date_from,
+            observed_end=val.date_to,
+            meta={str(k): str(v) for k, v in (meta or {}).items() if str(v)},
+        )
+        self._artifacts.append(art)
+        if not val.valid:
+            self._errors.append(f"{safe_name}: {val.error or 'validation failed'}")
+        return art
+
+    def reuse_existing(
+        self,
+        filename: str,
+        *,
+        artifact_id: str,
+        kind: str,
+        period: str,
+        currency: str = "",
+        meta: Mapping[str, str] | None = None,
+        validator: ValidatorFn | None = None,
+    ) -> Artifact | None:
+        """Validate and register an already-staged file in `stage.root` (for `--skip-existing` reruns)."""
+        safe_name = sanitize_filename(filename)
+        for existing in self._artifacts:
+            if existing.name == safe_name:
+                return existing
+        raw_dest = self.root / safe_name
+        if raw_dest.is_symlink():
+            return None
+        dest = raw_dest.resolve()
+        if dest.parent != self.root or not dest.is_file():
+            return None
+        eff_validator = validator
+        if self.spec is not None:
+            amap = self.spec.artifact_map()
+            if artifact_id not in amap:
+                raise ValueError(f"Undeclared artifact_id {artifact_id!r} for provider {self.spec.id!r}")
+            if eff_validator is None:
+                eff_validator = amap[artifact_id].validator
+        size_bytes = dest.stat().st_size
+        val = eff_validator(dest) if eff_validator is not None else ValidationResult(valid=size_bytes > 0)
+        if not val.valid:
+            # Remove the invalid prior staged file so the provider can re-download and re-stage cleanly.
+            dest.unlink(missing_ok=True)
+            return None
+        art = Artifact(
+            artifact_id=artifact_id,
+            path=dest,
+            name=safe_name,
+            sha256=sha256_file(dest),
+            bytes=size_bytes,
+            provider=self.provider_id,
+            kind=kind,
+            period=period,
+            currency=currency or val.currency,
+            valid=True,
+            observed_start=val.date_from,
+            observed_end=val.date_to,
+            meta={str(k): str(v) for k, v in (meta or {}).items() if str(v)},
+        )
+        self._artifacts.append(art)
+        return art
+
+    def add_bytes(
+        self,
+        data: bytes,
+        *,
+        artifact_id: str,
+        kind: str,
+        period: str,
+        filename: str,
+        currency: str = "",
+        meta: Mapping[str, str] | None = None,
+        validator: ValidatorFn | None = None,
+    ) -> Artifact:
+        """Stage in-memory bytes atomically with `0o600` permissions, SHA-256 hashing, and validation."""
+        safe_name = sanitize_filename(filename)
+        tmp = self.root / f".{safe_name}.{os.getpid()}.{secrets.token_hex(6)}.src"
+        try:
+            with open_private_exclusive(tmp) as wf:
+                wf.write(data)
+            return self.add(
+                tmp,
+                artifact_id=artifact_id,
+                kind=kind,
+                period=period,
+                filename=safe_name,
+                currency=currency,
+                meta=meta,
+                validator=validator,
+                move=True,
+            )
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def rename_artifact(
+        self,
+        old_name: str,
+        new_filename: str,
+        *,
+        meta_updates: Mapping[str, str] | None = None,
+    ) -> Artifact | None:
+        """Atomically rename an already-staged artifact and optionally update its `meta`."""
+        safe_new = sanitize_filename(new_filename)
+        for idx, art in enumerate(self._artifacts):
+            if art.name != old_name:
+                continue
+            new_path = (self.root / safe_new).resolve()
+            if new_path.parent != self.root:
+                raise ValueError(f"Renamed path escapes stage root: {safe_new!r}")
+            if new_path != art.path:
+                if new_path.exists():
+                    raise FileExistsError(f"Cannot rename onto existing artifact: {safe_new!r}")
+                publish_exclusive_file(art.path, new_path)
+            merged_meta = dict(art.meta)
+            if meta_updates:
+                for k, v in meta_updates.items():
+                    if str(v):
+                        merged_meta[str(k)] = str(v)
+                    else:
+                        merged_meta.pop(str(k), None)
+            updated = Artifact(
+                artifact_id=art.artifact_id,
+                path=new_path,
+                name=safe_new,
+                sha256=art.sha256,
+                bytes=art.bytes,
+                provider=art.provider,
+                kind=art.kind,
+                period=art.period,
+                currency=art.currency,
+                valid=art.valid,
+                error=art.error,
+                observed_start=art.observed_start,
+                observed_end=art.observed_end,
+                meta=merged_meta,
+            )
+            self._artifacts[idx] = updated
+            return updated
+        return None
+
+    def skip(self, artifact_id: str, reason: str) -> None:
+        if self.spec is not None and artifact_id not in self.spec.artifact_map():
+            raise ValueError(f"Undeclared artifact_id {artifact_id!r} for provider {self.spec.id!r}")
+        self._skipped.append({"artifact": artifact_id, "reason": reason})
+
+    def error(self, message: str) -> None:
+        self._errors.append(message)
+
+    def write_manifest(
+        self,
+        *,
+        timings_s: dict[str, float] | None = None,
+        period_start: date | None = None,
+        period_end: date | None = None,
+    ) -> Path:
+        manifest_path = self.root / "manifest.json"
+        try:
+            tool_version = importlib.metadata.version("statement-fetch")
+        except importlib.metadata.PackageNotFoundError:
+            tool_version = "0.0.0-dev"
+        payload: dict[str, Any] = {
+            "schema_version": MANIFEST_SCHEMA_VERSION,
+            "api_version": API_VERSION,
+            "tool_version": tool_version,
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "provider": self.provider_id,
+            "artifacts": [a.to_manifest_dict() for a in self._artifacts],
+            "skipped": list(self._skipped),
+            "errors": list(self._errors),
+            "timings_s": dict(timings_s or {}),
+        }
+        if period_start is not None:
+            payload["period_start"] = period_start.isoformat()
+        if period_end is not None:
+            payload["period_end"] = period_end.isoformat()
+        write_private_text_atomic(manifest_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+        return manifest_path
+
+
+def load_manifest(path: Path) -> tuple[Path, dict[str, Any]]:
+    """Load and validate a `manifest.json`, returning `(manifest_path, payload)`."""
+    target = (path / "manifest.json" if path.is_dir() else path).resolve()
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or raw.get("schema_version") != MANIFEST_SCHEMA_VERSION:
+        raise ValueError(f"Unsupported or invalid manifest: {target}")
+    if not isinstance(raw.get("artifacts"), list):
+        raise ValueError(f"Manifest missing artifacts list: {target}")
+    return target, raw

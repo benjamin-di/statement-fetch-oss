@@ -1,0 +1,686 @@
+"""Pure public CLI entrypoint and subcommand dispatcher for `statement-fetch`."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from . import api
+from ._playwright import check_playwright_available
+from ._validators import inspect_generic_file
+from .providers.example_bank import ExampleBankProvider
+from .sinks.directory import DirectorySink
+
+_CLI_SCHEMA_VERSION = 1
+_PLUGIN_REGISTRY: api.PluginRegistry | None = None
+
+
+def _emit_json(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, default=str, indent=2, ensure_ascii=False), flush=True)
+
+
+def _emit_error(
+    command: str,
+    message: str,
+    *,
+    json_output: bool,
+    exit_code: int = api.EXIT_ERROR,
+    status: str = "error",
+    extra: dict[str, Any] | None = None,
+) -> int:
+    if json_output:
+        payload: dict[str, Any] = {
+            "schema_version": _CLI_SCHEMA_VERSION,
+            "command": command,
+            "ok": False,
+            "status": status,
+            "exit_code": exit_code,
+            "error": message,
+        }
+        if extra:
+            payload.update(extra)
+        _emit_json(payload)
+    else:
+        print(f"ERROR: {message}", file=sys.stderr)
+    return exit_code
+
+
+def get_plugin_registry() -> api.PluginRegistry:
+    """Return the shared lazy plugin registry (built-ins + installed entry points)."""
+    global _PLUGIN_REGISTRY
+    if _PLUGIN_REGISTRY is None:
+        reg = api.PluginRegistry()
+        reg.register_provider(ExampleBankProvider())
+        reg.register_sink(DirectorySink())
+        reg.discover_entry_points()
+        _PLUGIN_REGISTRY = reg
+    return _PLUGIN_REGISTRY
+
+
+def _parse_opt_pairs(pairs: list[str], spec: api.ProviderSpec) -> dict[str, Any]:
+    return api.parse_provider_options(pairs, spec)
+
+
+def _parse_sink_opts(args: argparse.Namespace) -> dict[str, str]:
+    cfg: dict[str, str] = {}
+    for raw in getattr(args, "sink_opt", ()) or ():
+        if "=" not in raw:
+            raise ValueError(f"Invalid --sink-opt {raw!r}; expected KEY=VALUE.")
+        k, v = raw.split("=", 1)
+        cfg[k.strip()] = v
+    sink_dir = getattr(args, "sink_dir", None)
+    if sink_dir is not None and "dir" not in cfg:
+        cfg["dir"] = str(sink_dir)
+    return cfg
+
+
+def run_doctor(*, json_output: bool = False) -> int:
+    checks: dict[str, dict[str, Any]] = {}
+    ok = True
+    try:
+        reg = get_plugin_registry()
+        checks["plugins"] = {
+            "ok": True,
+            "providers": reg.list_provider_ids(),
+            "sinks": reg.list_sink_ids(),
+        }
+    except Exception as exc:
+        checks["plugins"] = {"ok": False, "error": str(exc)}
+        ok = False
+
+    pw_check = check_playwright_available()
+    checks["playwright"] = pw_check
+    if not pw_check.get("ok"):
+        ok = False
+
+    rc = api.EXIT_OK if ok else api.EXIT_ERROR
+    if json_output:
+        _emit_json({
+            "schema_version": _CLI_SCHEMA_VERSION,
+            "command": "doctor",
+            "ok": ok,
+            "status": "ok" if ok else "failed",
+            "exit_code": rc,
+            "checks": checks,
+        })
+    else:
+        for name, info in checks.items():
+            mark = "OK" if info.get("ok") else "FAIL"
+            detail = info.get("executable") or info.get("package") or info.get("error") or "ok"
+            print(f"[{mark}] {name}: {detail}")
+    return rc
+
+
+def run_inspect(paths: list[Path], *, json_output: bool = False) -> int:
+    ok = True
+    results: list[dict[str, Any]] = []
+    for path in paths:
+        if not path.is_file():
+            ok = False
+            results.append({"path": str(path), "name": path.name, "valid": False, "error": "file not found"})
+            if not json_output:
+                print(f"ERROR: file not found: {path}", file=sys.stderr)
+            continue
+        res = inspect_generic_file(path)
+        if not res.valid:
+            ok = False
+        results.append({
+            "path": str(path),
+            "name": path.name,
+            "kind": res.kind,
+            "valid": res.valid,
+            "rows": res.rows,
+            "error": res.error,
+            "bytes": path.stat().st_size,
+            "sha256_12": api.sha256_file(path)[:12],
+        })
+        if not json_output:
+            print(res.summary)
+    rc = api.EXIT_OK if ok else api.EXIT_ERROR
+    if json_output:
+        _emit_json({
+            "schema_version": _CLI_SCHEMA_VERSION,
+            "command": "inspect",
+            "ok": ok,
+            "status": "ok" if ok else "invalid",
+            "exit_code": rc,
+            "files": results,
+        })
+    return rc
+
+
+def run_providers(*, json_output: bool = False) -> int:
+    try:
+        reg = get_plugin_registry()
+        all_ids = reg.list_provider_ids()
+    except Exception as exc:
+        return _emit_error("providers", str(exc), json_output=json_output, exit_code=api.EXIT_ERROR)
+
+    entries: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    for pid in all_ids:
+        try:
+            prov = reg.get_provider(pid)
+            entries.append(prov.spec.to_dict())
+        except Exception as exc:
+            err_msg = str(exc) or exc.__class__.__name__
+            errors.append({"id": pid, "error": err_msg})
+            entries.append({
+                "id": pid,
+                "display_name": pid,
+                "login_url": "",
+                "allowed_hosts": [],
+                "artifacts": [],
+                "options": [],
+                "supports_accounts": False,
+                "error": err_msg,
+            })
+    ok = not errors
+    rc = api.EXIT_OK if ok else api.EXIT_ERROR
+    if json_output:
+        payload: dict[str, Any] = {
+            "schema_version": _CLI_SCHEMA_VERSION,
+            "command": "providers",
+            "ok": ok,
+            "status": "ok" if ok else "error",
+            "exit_code": rc,
+            "providers": entries,
+        }
+        if errors:
+            payload["errors"] = errors
+        _emit_json(payload)
+    else:
+        for e in entries:
+            if e.get("error"):
+                print(f"{e['id']:<14} ERROR: {e['error']}", file=sys.stderr)
+            else:
+                arts = ",".join(a["id"] for a in e.get("artifacts", [])) or "-"
+                print(f"{e['id']:<14} artifacts={arts:<15} {e['login_url']}")
+    return rc
+
+
+def _run_fetch(args: argparse.Namespace) -> int:
+    try:
+        reg = get_plugin_registry()
+        provider = reg.get_provider(args.provider)
+    except ValueError as exc:
+        return _emit_error(
+            "fetch", str(exc), json_output=args.json_output, exit_code=api.EXIT_USAGE, status="usage_error", extra={"provider": args.provider}
+        )
+    except Exception as exc:
+        return _emit_error("fetch", str(exc), json_output=args.json_output, exit_code=api.EXIT_ERROR, extra={"provider": args.provider})
+
+    spec = provider.spec
+    want_upload = bool(args.upload or args.dry_run_upload)
+
+    try:
+        if args.skip_existing and args.output_dir is None:
+            raise ValueError("--skip-existing requires --output-dir.")
+        if not want_upload and (args.sink_dir is not None or args.sink_opt):
+            raise ValueError("--sink-dir / --sink-opt require --upload or --dry-run-upload.")
+        start_d, end_d, explicit = api.resolve_date_range(
+            month_str=args.month,
+            date_from_str=args.date_from,
+            date_to_str=args.date_to,
+        )
+        opts = _parse_opt_pairs(args.opt, spec)
+        raw_arts_list = [a.strip() for a in (args.artifacts or "").split(",") if a.strip()]
+        raw_arts = tuple(raw_arts_list) or spec.default_artifact_ids()
+        resolved_arts = spec.resolve_artifacts(raw_arts)
+        raw_accts = tuple(a.strip() for a in (args.accounts or "").split(",") if a.strip() and a.strip() != "all")
+        req = api.FetchRequest(
+            period_start=start_d,
+            period_end=end_d,
+            explicit_range=explicit,
+            artifacts=resolved_arts,
+            accounts=raw_accts,
+            options=opts,
+            login_timeout_s=float(args.login_timeout),
+            skip_existing=bool(args.skip_existing),
+        )
+        resolved_arts = api.validate_fetch_request(provider, req)
+        login_url, allowed_hosts = api.resolve_provider_target(provider, req)
+
+        resolved_sink_obj: api.Sink | None = None
+        sink_cfg: dict[str, str] = {}
+        if want_upload:
+            raw_sink = (args.sink or "auto").strip().lower()
+            sink_id = "dir" if raw_sink == "auto" else raw_sink
+            resolved_sink_obj = reg.get_sink(sink_id)
+            sink_cfg = _parse_sink_opts(args)
+            resolved_sink_obj.validate_config(sink_cfg)
+    except ValueError as exc:
+        return _emit_error(
+            "fetch", str(exc), json_output=args.json_output, exit_code=api.EXIT_USAGE, status="usage_error", extra={"provider": spec.id}
+        )
+    except Exception as exc:
+        return _emit_error("fetch", str(exc), json_output=args.json_output, exit_code=api.EXIT_ERROR, extra={"provider": spec.id})
+
+    if args.dry_run:
+        plan: dict[str, Any] = {
+            "schema_version": _CLI_SCHEMA_VERSION,
+            "command": "fetch",
+            "provider": spec.id,
+            "ok": True,
+            "status": "dry_run",
+            "exit_code": api.EXIT_OK,
+            "login_url": login_url,
+            "allowed_hosts": list(allowed_hosts),
+            "period_start": start_d.isoformat(),
+            "period_end": end_d.isoformat(),
+            "artifacts": list(resolved_arts),
+            "accounts": list(raw_accts),
+            "options": opts,
+        }
+        if resolved_sink_obj is not None:
+            plan["sink"] = resolved_sink_obj.id
+        if args.json_output:
+            _emit_json(plan)
+        else:
+            print(f"[dry-run] {spec.id} ({spec.display_name}) -> {login_url}")
+            print(f"  period={start_d.isoformat()}..{end_d.isoformat()} artifacts={','.join(resolved_arts)}")
+        return api.EXIT_OK
+
+    host: api.Host = api.PlaywrightHost()
+    auto_stage = args.output_dir is None
+    effective_stage_dir: Path
+    if args.output_dir is not None:
+        effective_stage_dir = args.output_dir
+    else:
+        raw_stage = Path(tempfile.mkdtemp(prefix=f"sf-{spec.id}-"))
+        os.chmod(raw_stage, 0o700)
+        effective_stage_dir = raw_stage.resolve()
+
+    def _on_stage(name: str) -> None:
+        if not args.quiet and not args.json_output:
+            print(f"[{spec.id}] stage={name}", file=sys.stderr, flush=True)
+
+    try:
+        result = asyncio.run(
+            api.run_async_fetch(
+                provider,
+                host,
+                req,
+                stage_dir=effective_stage_dir,
+                on_stage=_on_stage,
+            )
+        )
+    except ValueError as exc:
+        if auto_stage:
+            shutil.rmtree(effective_stage_dir, ignore_errors=True)
+        return _emit_error(
+            "fetch", str(exc), json_output=args.json_output, exit_code=api.EXIT_USAGE, status="usage_error", extra={"provider": spec.id}
+        )
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        kept_stage: str | None = str(effective_stage_dir)
+        if auto_stage and not any(effective_stage_dir.iterdir()):
+            shutil.rmtree(effective_stage_dir, ignore_errors=True)
+            kept_stage = None
+        return _emit_error(
+            "fetch",
+            "Interrupted by user.",
+            json_output=args.json_output,
+            exit_code=130,
+            status="cancelled",
+            extra={
+                "provider": spec.id,
+                "stage_dir": kept_stage,
+            },
+        )
+
+    # Clean up empty auto-allocated stage dirs when nothing was staged and no manifest was kept.
+    stage_cleaned = False
+    if auto_stage and result.status in ("login_timeout", "error") and not result.artifacts:
+        shutil.rmtree(effective_stage_dir, ignore_errors=True)
+        stage_cleaned = not effective_stage_dir.exists()
+
+    sink_payload: dict[str, Any] | None = None
+    sink_rc = api.EXIT_OK
+    is_dry_run_upload = bool(args.dry_run_upload)
+    has_valid_artifacts = any(a.valid for a in result.artifacts)
+    if resolved_sink_obj is not None and result.status in ("ok", "partial") and has_valid_artifacts and result.manifest_path is not None:
+        try:
+            sres = resolved_sink_obj.deliver(
+                result.manifest_path,
+                config=sink_cfg,
+                dry_run=is_dry_run_upload,
+            )
+            sink_payload = sres.to_dict()
+            if not sres.ok:
+                sink_rc = api.EXIT_ERROR
+            elif auto_stage and not is_dry_run_upload and result.status == "ok" and result.stage_dir and result.stage_dir.exists():
+                shutil.rmtree(result.stage_dir, ignore_errors=True)
+                stage_cleaned = not result.stage_dir.exists()
+        except Exception as exc:
+            sink_rc = api.EXIT_ERROR
+            sink_payload = {
+                "sink": resolved_sink_obj.id,
+                "ok": False,
+                "status": "error",
+                "error": str(exc),
+            }
+    elif resolved_sink_obj is not None and auto_stage and not is_dry_run_upload and result.status == "empty" and result.stage_dir and result.stage_dir.exists():
+        shutil.rmtree(result.stage_dir, ignore_errors=True)
+        stage_cleaned = not result.stage_dir.exists()
+
+    rc_map = {
+        "ok": api.EXIT_OK,
+        "empty": api.EXIT_OK,
+        "partial": api.EXIT_PARTIAL,
+        "login_timeout": api.EXIT_LOGIN_TIMEOUT,
+        "error": api.EXIT_ERROR,
+    }
+    rc = sink_rc if sink_rc != api.EXIT_OK else rc_map.get(result.status, api.EXIT_ERROR)
+    reported_stage = None if stage_cleaned else (str(result.stage_dir) if result.stage_dir else None)
+    payload: dict[str, Any] = {
+        "schema_version": _CLI_SCHEMA_VERSION,
+        "command": "fetch",
+        "provider": spec.id,
+        "ok": rc == api.EXIT_OK,
+        "status": result.status,
+        "exit_code": rc,
+        "stage_dir": reported_stage,
+        "stage_dir_cleaned": stage_cleaned,
+        "manifest": None if stage_cleaned else (str(result.manifest_path) if result.manifest_path else None),
+        "files": [a.to_manifest_dict() for a in result.artifacts],
+        "skipped": list(result.skipped),
+        "errors": list(result.errors),
+        "timings_s": result.timings_s,
+    }
+    if sink_payload is not None:
+        payload["sink"] = sink_payload
+
+    if args.json_output:
+        _emit_json(payload)
+    elif not args.quiet:
+        print(f"[{spec.id}] status={result.status} files={len(result.artifacts)} stage={reported_stage}")
+        for err in result.errors:
+            print(f"  ERROR: {err}", file=sys.stderr)
+        if sink_payload is not None:
+            sink_id_lbl = sink_payload.get("sink", "sink")
+            if "error" in sink_payload:
+                print(f"[{sink_id_lbl}] ok=False error={sink_payload['error']}", file=sys.stderr)
+            else:
+                dest_detail = (sink_payload.get("details") or {}).get("dest_dir")
+                dest_suffix = f" dest={dest_detail}" if dest_detail else ""
+                print(
+                    f"[{sink_id_lbl}] ok={sink_payload['ok']} delivered={len(sink_payload.get('delivered', ()))} "
+                    f"skipped={len(sink_payload.get('skipped', ()))} failed={len(sink_payload.get('failed', ()))}"
+                    f"{dest_suffix}"
+                )
+                for fail in sink_payload.get("failed") or ():
+                    fname = fail.get("name", "?")
+                    ferr = fail.get("error", "failed")
+                    print(f"  SINK ERROR ({fname}): {ferr}", file=sys.stderr)
+    return rc
+
+
+def _run_accounts(args: argparse.Namespace) -> int:
+    try:
+        reg = get_plugin_registry()
+        provider = reg.get_provider(args.provider)
+        if not provider.spec.supports_accounts or not isinstance(provider, api.AccountsProvider):
+            raise ValueError(f"Provider {provider.spec.id!r} does not support `accounts` discovery.")
+        opts = _parse_opt_pairs(args.opt, provider.spec)
+        req = api.AccountsRequest(
+            login_timeout_s=float(args.login_timeout),
+            options=opts,
+        )
+        api.resolve_provider_target(provider, req)
+        host: api.Host = api.PlaywrightHost()
+    except ValueError as exc:
+        return _emit_error(
+            "accounts", str(exc), json_output=args.json_output, exit_code=api.EXIT_USAGE, status="usage_error", extra={"provider": args.provider}
+        )
+    except Exception as exc:
+        return _emit_error("accounts", str(exc), json_output=args.json_output, exit_code=api.EXIT_ERROR, extra={"provider": args.provider})
+
+    def _on_stage(name: str) -> None:
+        if not args.quiet and not args.json_output:
+            print(f"[{provider.spec.id}] stage={name}", file=sys.stderr, flush=True)
+
+    try:
+        accounts = asyncio.run(
+            api.run_async_accounts(
+                provider,
+                host,
+                req,
+                on_stage=_on_stage,
+            )
+        )
+    except ValueError as exc:
+        return _emit_error(
+            "accounts",
+            str(exc),
+            json_output=args.json_output,
+            exit_code=api.EXIT_USAGE,
+            status="usage_error",
+            extra={"provider": provider.spec.id},
+        )
+    except api.LoginTimeoutError as exc:
+        return _emit_error(
+            "accounts",
+            str(exc),
+            json_output=args.json_output,
+            exit_code=api.EXIT_LOGIN_TIMEOUT,
+            status="login_timeout",
+            extra={"provider": provider.spec.id},
+        )
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        return _emit_error(
+            "accounts",
+            "Interrupted by user.",
+            json_output=args.json_output,
+            exit_code=130,
+            status="cancelled",
+            extra={"provider": provider.spec.id},
+        )
+    except Exception as exc:
+        return _emit_error(
+            "accounts", str(exc), json_output=args.json_output, exit_code=api.EXIT_ERROR, extra={"provider": provider.spec.id}
+        )
+
+    rows = [
+        {"id": a.id, "label": a.label, "owner": a.owner, "kind": a.kind, "currency": a.currency, **a.extra}
+        for a in accounts
+    ]
+    if args.json_output:
+        _emit_json({
+            "schema_version": _CLI_SCHEMA_VERSION,
+            "command": "accounts",
+            "provider": provider.spec.id,
+            "ok": True,
+            "status": "ok",
+            "exit_code": api.EXIT_OK,
+            "accounts": rows,
+        })
+    else:
+        for r in rows:
+            print(f"{r['id']:<16} {r['owner'] or '-':<10} {r['kind'] or '-':<12} {r['currency'] or '-':<5} {r['label']}")
+    return api.EXIT_OK
+
+
+def _run_upload(args: argparse.Namespace) -> int:
+    manifest_paths: list[Path] = []
+    invalid_paths: list[str] = []
+    for p in args.paths:
+        if p.is_dir() and (p / "manifest.json").is_file():
+            manifest_paths.append(p / "manifest.json")
+        elif p.is_file() and p.suffix.lower() == ".json":
+            manifest_paths.append(p)
+        else:
+            invalid_paths.append(str(p))
+
+    if invalid_paths:
+        return _emit_error(
+            "upload",
+            f"Not a staging directory or manifest.json: {', '.join(invalid_paths)}",
+            json_output=args.json_output,
+            exit_code=api.EXIT_USAGE,
+            status="usage_error",
+        )
+
+    if args.local_only:
+        validated: list[dict[str, Any]] = []
+        ok_local = True
+        for mp in manifest_paths:
+            try:
+                res = api.verify_manifest_artifacts(mp)
+                if not res["ok"]:
+                    ok_local = False
+                validated.append(res)
+            except Exception as exc:
+                ok_local = False
+                validated.append({"manifest": str(mp), "ok": False, "error": str(exc)})
+        rc = api.EXIT_OK if ok_local else api.EXIT_ERROR
+        if args.json_output:
+            _emit_json({
+                "schema_version": _CLI_SCHEMA_VERSION,
+                "command": "upload",
+                "sink": "local-only",
+                "ok": ok_local,
+                "status": "local_only" if ok_local else "error",
+                "exit_code": rc,
+                "manifests": validated,
+            })
+        else:
+            for item in validated:
+                print(f"[local-only] {item['manifest']} ok={item['ok']}")
+        return rc
+
+    try:
+        reg = get_plugin_registry()
+        raw_sink = (args.sink or "auto").strip().lower()
+        sink_id = "dir" if raw_sink == "auto" else raw_sink
+        sink_obj = reg.get_sink(sink_id)
+        cfg = _parse_sink_opts(args)
+        sink_obj.validate_config(cfg)
+    except ValueError as exc:
+        return _emit_error("upload", str(exc), json_output=args.json_output, exit_code=api.EXIT_USAGE, status="usage_error")
+    except Exception as exc:
+        return _emit_error("upload", str(exc), json_output=args.json_output, exit_code=api.EXIT_ERROR)
+
+    results: list[dict[str, Any]] = []
+    ok_all = True
+    for mp in manifest_paths:
+        try:
+            sres = sink_obj.deliver(mp, config=cfg, dry_run=args.dry_run)
+            if not sres.ok:
+                ok_all = False
+            results.append(sres.to_dict())
+        except Exception as exc:
+            ok_all = False
+            results.append({
+                "sink": sink_obj.id,
+                "ok": False,
+                "status": "error",
+                "manifest": str(mp),
+                "error": str(exc),
+            })
+
+    rc = api.EXIT_OK if ok_all else api.EXIT_ERROR
+    if args.json_output:
+        _emit_json({
+            "schema_version": _CLI_SCHEMA_VERSION,
+            "command": "upload",
+            "sink": sink_obj.id,
+            "ok": ok_all,
+            "status": "ok" if ok_all else "error",
+            "exit_code": rc,
+            "results": results,
+        })
+    else:
+        for r in results:
+            if "error" in r:
+                print(f"[{sink_obj.id}] ok=False error={r['error']}", file=sys.stderr)
+            else:
+                print(
+                    f"[{sink_obj.id}] ok={r['ok']} delivered={len(r.get('delivered', ()))} "
+                    f"skipped={len(r.get('skipped', ()))} failed={len(r.get('failed', ()))}"
+                )
+    return rc
+
+
+def build_subcommand_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="statement-fetch",
+        description="Zero-LLM-in-Bank async statement fetcher, validator, and pluggable sink runner.",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    ft = sub.add_parser("fetch", help="Fetch statements from an automated provider (e.g. example-bank).")
+    ft.add_argument("provider", help="Provider id (see `statement-fetch providers`).")
+    ft.add_argument("--month", default="", help="Target close month YYYY-MM (default: previous calendar month).")
+    ft.add_argument("--from", dest="date_from", default="", help="Filter start date (YYYY-MM-DD or DD/MM/YYYY).")
+    ft.add_argument("--to", dest="date_to", default="", help="Filter end date (YYYY-MM-DD or DD/MM/YYYY; default: today).")
+    ft.add_argument("--artifacts", default="", help="Comma-separated artifacts (default: provider defaults).")
+    ft.add_argument("--accounts", default="all", help="Comma-separated account filters, or 'all'.")
+    ft.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Staging directory for verified files (existing files are never overwritten; pass --skip-existing to reuse valid existing files).",
+    )
+    ft.add_argument("--skip-existing", action="store_true", help="Reuse valid matching files already in --output-dir.")
+    ft.add_argument("--dry-run", action="store_true", help="Validate options and print execution plan without launching a browser.")
+    ft.add_argument("--login-timeout", type=float, default=600.0, help="Seconds to wait for login (default: 600).")
+    ft.add_argument("--upload", action="store_true", help="Deliver staged files to the target sink after fetching.")
+    ft.add_argument("--dry-run-upload", action="store_true", help="Run sink dry-run after fetching (retains staged files).")
+    ft.add_argument("--sink", default="auto", help="Upload sink: auto (dir), dir, or any installed sink id.")
+    ft.add_argument("--sink-dir", type=Path, default=None, help="Output directory for --sink dir.")
+    ft.add_argument("--sink-opt", action="append", default=[], metavar="KEY=VALUE", help="Sink-specific option (repeatable).")
+    ft.add_argument("--opt", action="append", default=[], metavar="KEY=VALUE", help="Provider-specific option (repeatable).")
+    ft.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout.")
+    ft.add_argument("--quiet", action="store_true", help="Suppress human progress messages.")
+
+    ac = sub.add_parser("accounts", help="Discover and list accounts for an automated provider.")
+    ac.add_argument("provider", help="Provider id (see `statement-fetch providers`).")
+    ac.add_argument("--opt", action="append", default=[], metavar="KEY=VALUE", help="Provider-specific option (repeatable).")
+    ac.add_argument("--login-timeout", type=float, default=600.0, help="Seconds to wait for login (default: 600).")
+    ac.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout.")
+    ac.add_argument("--quiet", action="store_true", help="Suppress human progress messages.")
+
+    pr = sub.add_parser("providers", help="List installed providers, login URLs, and supported artifacts.")
+    pr.add_argument("--json", dest="json_output", action="store_true")
+
+    up = sub.add_parser("upload", help="Verify staged manifest(s) and deliver artifacts to a configured sink.")
+    up.add_argument("paths", nargs="+", type=Path, metavar="MANIFEST_OR_DIR", help="Staging directory or manifest.json path.")
+    up.add_argument("--sink", default="auto", help="Upload sink id (default: auto -> dir).")
+    up.add_argument("--sink-dir", type=Path, default=None, help="Output directory when delivering to --sink dir.")
+    up.add_argument("--sink-opt", action="append", default=[], metavar="KEY=VALUE", help="Sink-specific option (repeatable).")
+    up.add_argument("--local-only", action="store_true", help="Verify manifest schema, files, and SHA-256 locally without delivering.")
+    up.add_argument("--dry-run", action="store_true", help="Run sink dry-run without mutating destination state.")
+    up.add_argument("--json", dest="json_output", action="store_true")
+
+    doc = sub.add_parser("doctor", help="Preflight check for plugins and Playwright availability.")
+    doc.add_argument("--json", dest="json_output", action="store_true")
+
+    insp = sub.add_parser("inspect", help="Validate and preview local statement files.")
+    insp.add_argument("files", nargs="+", type=Path, metavar="FILE")
+    insp.add_argument("--json", dest="json_output", action="store_true")
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = build_subcommand_parser().parse_args(raw_argv)
+    if args.command == "doctor":
+        return run_doctor(json_output=args.json_output)
+    if args.command == "inspect":
+        return run_inspect(args.files, json_output=args.json_output)
+    if args.command == "providers":
+        return run_providers(json_output=args.json_output)
+    if args.command == "upload":
+        return _run_upload(args)
+    if args.command == "fetch":
+        return _run_fetch(args)
+    if args.command == "accounts":
+        return _run_accounts(args)
+    return api.EXIT_USAGE
