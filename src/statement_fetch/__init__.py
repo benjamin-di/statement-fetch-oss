@@ -1,4 +1,4 @@
-"""statement-fetch: Zero-LLM-in-Bank async statement fetcher, validator, and pluggable sink runner."""
+"""statement-fetch: Zero-LLM async fetcher, validator, and pluggable sink runner for authenticated web portals."""
 from __future__ import annotations
 
 from . import api

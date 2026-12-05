@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.1] - 2026-12-05
+
+### Changed
+- Broadened package description, CLI help text, and README positioning beyond banking to cover all authenticated document/statement/invoice web portals (insurance, utilities/SaaS billing, payroll/HR, private funds, government/tax, and downstream sinks).
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v0.5.0`.
+
 ## [0.5.0] - 2026-12-05
 
 ### Added

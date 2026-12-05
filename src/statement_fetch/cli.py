@@ -610,7 +610,7 @@ def _run_upload(args: argparse.Namespace) -> int:
 def build_subcommand_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="statement-fetch",
-        description="Zero-LLM-in-Bank async statement fetcher, validator, and pluggable sink runner.",
+        description="Zero-LLM async fetcher, structural validator, and pluggable sink runner for statements, invoices, and documents from authenticated web portals.",
     )
     sub = p.add_subparsers(dest="command", required=True)
 
