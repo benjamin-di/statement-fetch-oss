@@ -139,6 +139,17 @@ class Stage:
         self._skipped: list[dict[str, str]] = []
         self._errors: list[str] = []
         self._coverage: dict[str, dict[str, Any]] = {}
+        self._diagnostics: Any = None
+
+    def attach_diagnostics(self, recorder: Any) -> None:
+        """Attach an optional `DiagnosticRecorder` to capture provider `stage.note(...)` milestones."""
+        self._diagnostics = recorder
+
+    def note(self, step: str, detail: str = "") -> None:
+        """Record an optional redacted diagnostic milestone when a recorder is attached."""
+        rec = self._diagnostics
+        if rec is not None and hasattr(rec, "record"):
+            rec.record(step, detail=detail)
 
     @property
     def artifacts(self) -> tuple[Artifact, ...]:
@@ -432,6 +443,7 @@ class Stage:
         period_start: date | None = None,
         period_end: date | None = None,
         requested_artifacts: tuple[str, ...] | list[str] | None = None,
+        diagnostics: dict[str, Any] | None = None,
     ) -> Path:
         manifest_path = self.root / "manifest.json"
         if period_start is not None and period_end is not None:
@@ -469,6 +481,8 @@ class Stage:
             "coverage": dict(self.coverage),
             "timings_s": dict(timings_s or {}),
         }
+        if diagnostics:
+            payload["diagnostics"] = dict(diagnostics)
         if period_start is not None:
             payload["period_start"] = period_start.isoformat()
         if period_end is not None:

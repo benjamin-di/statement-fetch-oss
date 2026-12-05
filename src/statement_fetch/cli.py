@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from . import api
+from ._diagnostics import configure_logging
 from ._playwright import check_playwright_available
 from ._validators import inspect_generic_file
 from .providers.example_bank import ExampleBankProvider
@@ -365,7 +366,7 @@ def _run_fetch(args: argparse.Namespace) -> int:
         effective_stage_dir = raw_stage.resolve()
 
     def _on_stage(name: str) -> None:
-        if not args.quiet and not args.json_output:
+        if not args.quiet:
             print(f"[{spec.id}] stage={name}", file=sys.stderr, flush=True)
 
     try:
@@ -376,6 +377,7 @@ def _run_fetch(args: argparse.Namespace) -> int:
                 req,
                 stage_dir=effective_stage_dir,
                 on_stage=_on_stage,
+                debug_dir=getattr(args, "debug_dir", None),
             )
         )
     except ValueError as exc:
@@ -462,6 +464,7 @@ def _run_fetch(args: argparse.Namespace) -> int:
         "skipped": list(result.skipped),
         "errors": list(result.errors),
         "timings_s": result.timings_s,
+        "diagnostics": result.diagnostics,
     }
     if sink_payload is not None:
         payload["sink"] = sink_payload
@@ -729,6 +732,13 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     ft.add_argument("--opt", action="append", default=[], metavar="KEY=VALUE", help="Provider-specific option (repeatable).")
     ft.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout.")
     ft.add_argument("--quiet", action="store_true", help="Suppress human progress messages.")
+    ft.add_argument("-v", "--verbose", action="store_true", help="Enable DEBUG logging to stderr.")
+    ft.add_argument(
+        "--debug-dir",
+        type=Path,
+        default=None,
+        help="Optional local directory to write redacted diagnostics and structural DOM/UI snapshot on non-ok fetch.",
+    )
 
     ac = sub.add_parser("accounts", help="Discover and list accounts for an automated provider.")
     ac.add_argument("provider", help="Provider id (see `statement-fetch providers`).")
@@ -822,6 +832,10 @@ def run_host_setup(
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = build_subcommand_parser().parse_args(raw_argv)
+    configure_logging(
+        level_name="DEBUG" if getattr(args, "verbose", False) else None,
+        default_level="WARNING",
+    )
     if args.command == "doctor":
         try:
             host_cfg = _parse_host_opts(args)

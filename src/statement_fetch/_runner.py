@@ -33,6 +33,12 @@ from ._contracts import (
     allowed_document_url,
     validate_target,
 )
+from ._diagnostics import (
+    MAX_DIAGNOSTIC_BYTES,
+    STRUCTURAL_DOM_SNAPSHOT_JS,
+    DiagnosticRecorder,
+    write_debug_bundle,
+)
 from ._staging import Stage
 
 log = logging.getLogger("statement-fetch.runner")
@@ -410,6 +416,29 @@ def _validate_host_target_compatibility(provider: Provider[Any], host: Host[Any,
         )
 
 
+async def _capture_session_snapshot(session: Any) -> tuple[str | None, str | None]:
+    """Best-effort capture of a redacted text-stripped DOM snapshot (Web) or UI snapshot (Android)."""
+    if session is None:
+        return None, None
+    eval_fn = getattr(session, "evaluate", None)
+    if callable(eval_fn):
+        try:
+            dom = await asyncio.wait_for(eval_fn(STRUCTURAL_DOM_SNAPSHOT_JS), timeout=5.0)
+            if isinstance(dom, str):
+                return dom, None
+        except Exception as exc:
+            log.debug("debug DOM snapshot capture failed: %s", exc)
+    snap_fn = getattr(session, "snapshot", None)
+    if callable(snap_fn):
+        try:
+            ui = await asyncio.wait_for(snap_fn(), timeout=10.0)
+            if isinstance(ui, str):
+                return None, ui
+        except Exception as exc:
+            log.debug("debug UI snapshot capture failed: %s", exc)
+    return None, None
+
+
 async def run_authenticated_session(
     provider: Provider[Any],
     host: Host[Any, Any],
@@ -421,6 +450,8 @@ async def run_authenticated_session(
     on_stage: Callable[[str], None] | None = None,
     on_live_view: Callable[[str], None] | None = None,
     poll_interval: float = WATCH_EVERY,
+    diagnostics: DiagnosticRecorder | None = None,
+    on_before_close: Callable[[Any], Any] | None = None,
 ) -> Any:
     """Single authenticated session lifecycle shared by `fetch` and `accounts`."""
     _validate_host_target_compatibility(provider, host, target)
@@ -430,15 +461,27 @@ async def run_authenticated_session(
     logged_in = False
 
     def _emit_stage(name: str) -> None:
+        if diagnostics is not None:
+            diagnostics.set_stage(name)
         if on_stage is not None:
             with contextlib.suppress(Exception):
                 on_stage(name)
+
+    if diagnostics is not None:
+        attach_host = getattr(host, "attach_diagnostics", None)
+        if callable(attach_host):
+            attach_host(diagnostics)
 
     try:
         _emit_stage("opening")
         t_open = time.monotonic()
         session = await host.open(target)
         timing_buf["open"] = round(time.monotonic() - t_open, 3)
+
+        if diagnostics is not None:
+            attach_sess = getattr(session, "attach_diagnostics", None)
+            if callable(attach_sess):
+                attach_sess(diagnostics)
 
         expected_session_type = provider.spec.session_type
         if expected_session_type is not None and not isinstance(session, expected_session_type):
@@ -517,6 +560,11 @@ async def run_authenticated_session(
 
         return await action(session, timing_buf)
     finally:
+        if on_before_close is not None and session is not None:
+            with contextlib.suppress(Exception):
+                maybe_coro = on_before_close(session)
+                if asyncio.iscoroutine(maybe_coro):
+                    await maybe_coro
         try:
             if logged_in and session is not None:
                 _emit_stage("logoff")
@@ -576,6 +624,7 @@ async def run_async_fetch(
     on_stage: Callable[[str], None] | None = None,
     on_live_view: Callable[[str], None] | None = None,
     poll_interval: float = WATCH_EVERY,
+    debug_dir: Path | None = None,
 ) -> FetchResult:
     """Single async fetch orchestration path built on `run_authenticated_session`."""
     requested_artifacts = validate_fetch_request(provider, req)
@@ -592,12 +641,19 @@ async def run_async_fetch(
     )
     t0 = time.monotonic()
     timings: dict[str, float] = {}
+    recorder = DiagnosticRecorder()
     target = resolve_provider_target(provider, effective_req)
     _validate_host_target_compatibility(provider, host, target)
     try:
         stage = Stage(provider.spec.id, stage_dir=stage_dir, spec=provider.spec)
+        stage.attach_diagnostics(recorder)
     except Exception as exc:
+        recorder.set_error(exc)
         timings["total"] = round(time.monotonic() - t0, 3)
+        diag = recorder.to_dict(include_steps=True, max_bytes=MAX_DIAGNOSTIC_BYTES)
+        if debug_dir is not None:
+            with contextlib.suppress(Exception):
+                write_debug_bundle(debug_dir, diagnostics=diag)
         return FetchResult(
             provider=provider.spec.id,
             status="error",
@@ -605,12 +661,24 @@ async def run_async_fetch(
             manifest_path=None,
             errors=(str(exc) or exc.__class__.__name__,),
             timings_s=dict(timings),
+            diagnostics=diag,
         )
 
+    captured_debug: dict[str, str | None] = {"dom": None, "ui": None}
+    completed_ok = {"value": False}
+
     def _emit_stage(name: str) -> None:
+        recorder.set_stage(name)
         if on_stage is not None:
             with contextlib.suppress(Exception):
                 on_stage(name)
+
+    async def _before_close(sess: Any) -> None:
+        if debug_dir is None or completed_ok["value"]:
+            return
+        dom, ui = await _capture_session_snapshot(sess)
+        captured_debug["dom"] = dom
+        captured_debug["ui"] = ui
 
     async def _action(sess: Any, session_timings: dict[str, float]) -> FetchResult:
         _emit_stage("downloading")
@@ -629,11 +697,6 @@ async def run_async_fetch(
                 stage.error(f"Requested artifact {req_art!r} was neither staged nor skipped by provider.")
 
         session_timings["total"] = round(time.monotonic() - t0, 3)
-        manifest_path = stage.write_manifest(
-            timings_s=session_timings,
-            period_start=req.period_start,
-            period_end=req.period_end,
-        )
         has_valid = any(a.valid for a in stage.artifacts)
         has_unexhausted = any(
             isinstance(c, dict) and (c.get("exhausted") is False or bool(c.get("truncated_reason")))
@@ -649,6 +712,15 @@ async def run_async_fetch(
             status = "empty"
         else:
             status = "ok"
+
+        completed_ok["value"] = status == "ok"
+        diag = recorder.to_dict(include_steps=(status != "ok"), max_bytes=MAX_DIAGNOSTIC_BYTES)
+        manifest_path = stage.write_manifest(
+            timings_s=session_timings,
+            period_start=req.period_start,
+            period_end=req.period_end,
+            diagnostics=diag,
+        )
         return FetchResult(
             provider=provider.spec.id,
             status=status,
@@ -658,10 +730,11 @@ async def run_async_fetch(
             skipped=stage.skipped,
             errors=stage.errors,
             timings_s=dict(session_timings),
+            diagnostics=diag,
         )
 
     try:
-        return await run_authenticated_session(
+        res = await run_authenticated_session(
             provider,
             host,
             target=target,
@@ -671,9 +744,30 @@ async def run_async_fetch(
             on_stage=on_stage,
             on_live_view=on_live_view,
             poll_interval=poll_interval,
+            diagnostics=recorder,
+            on_before_close=_before_close if debug_dir is not None else None,
         )
+        if debug_dir is not None and res.status != "ok":
+            with contextlib.suppress(Exception):
+                write_debug_bundle(
+                    debug_dir,
+                    diagnostics=res.diagnostics,
+                    dom_snapshot=captured_debug["dom"],
+                    ui_snapshot=captured_debug["ui"],
+                )
+        return res
     except LoginTimeoutError as exc:
+        recorder.set_error(exc)
         timings["total"] = round(time.monotonic() - t0, 3)
+        diag = recorder.to_dict(include_steps=True, max_bytes=MAX_DIAGNOSTIC_BYTES)
+        if debug_dir is not None:
+            with contextlib.suppress(Exception):
+                write_debug_bundle(
+                    debug_dir,
+                    diagnostics=diag,
+                    dom_snapshot=captured_debug["dom"],
+                    ui_snapshot=captured_debug["ui"],
+                )
         kept_dir: Path | None = stage.root
         if stage.owns_dir and not stage.artifacts:
             shutil.rmtree(stage.root, ignore_errors=True)
@@ -685,9 +779,20 @@ async def run_async_fetch(
             manifest_path=None,
             errors=(str(exc) or f"Login timed out after {int(effective_req.login_timeout_s)}s",),
             timings_s=dict(timings),
+            diagnostics=diag,
         )
     except SessionClosedError as exc:
+        recorder.set_error(exc)
         timings["total"] = round(time.monotonic() - t0, 3)
+        diag = recorder.to_dict(include_steps=True, max_bytes=MAX_DIAGNOSTIC_BYTES)
+        if debug_dir is not None:
+            with contextlib.suppress(Exception):
+                write_debug_bundle(
+                    debug_dir,
+                    diagnostics=diag,
+                    dom_snapshot=captured_debug["dom"],
+                    ui_snapshot=captured_debug["ui"],
+                )
         kept_dir = stage.root
         if stage.owns_dir and not stage.artifacts:
             shutil.rmtree(stage.root, ignore_errors=True)
@@ -699,9 +804,20 @@ async def run_async_fetch(
             manifest_path=None,
             errors=(str(exc) or "Session was closed before fetch completed.",),
             timings_s=dict(timings),
+            diagnostics=diag,
         )
     except HostBusyError as exc:
+        recorder.set_error(exc)
         timings["total"] = round(time.monotonic() - t0, 3)
+        diag = recorder.to_dict(include_steps=True, max_bytes=MAX_DIAGNOSTIC_BYTES)
+        if debug_dir is not None:
+            with contextlib.suppress(Exception):
+                write_debug_bundle(
+                    debug_dir,
+                    diagnostics=diag,
+                    dom_snapshot=captured_debug["dom"],
+                    ui_snapshot=captured_debug["ui"],
+                )
         kept_dir = stage.root
         if stage.owns_dir and not stage.artifacts:
             shutil.rmtree(stage.root, ignore_errors=True)
@@ -713,23 +829,36 @@ async def run_async_fetch(
             manifest_path=None,
             errors=(str(exc) or "Target host is busy.",),
             timings_s=dict(timings),
+            diagnostics=diag,
         )
     except asyncio.CancelledError:
         timings["total"] = round(time.monotonic() - t0, 3)
         if stage.artifacts:
             stage.error("Cancelled during fetch.")
+            diag = recorder.to_dict(include_steps=True, max_bytes=MAX_DIAGNOSTIC_BYTES)
             with contextlib.suppress(Exception):
                 stage.write_manifest(
                     timings_s=timings,
                     period_start=req.period_start,
                     period_end=req.period_end,
+                    diagnostics=diag,
                 )
         elif stage.owns_dir:
             shutil.rmtree(stage.root, ignore_errors=True)
         raise
     except Exception as exc:
+        recorder.set_error(exc)
         stage.error(str(exc) or exc.__class__.__name__)
         timings["total"] = round(time.monotonic() - t0, 3)
+        diag = recorder.to_dict(include_steps=True, max_bytes=MAX_DIAGNOSTIC_BYTES)
+        if debug_dir is not None:
+            with contextlib.suppress(Exception):
+                write_debug_bundle(
+                    debug_dir,
+                    diagnostics=diag,
+                    dom_snapshot=captured_debug["dom"],
+                    ui_snapshot=captured_debug["ui"],
+                )
         manifest_path = None
         kept_dir = stage.root
         if stage.artifacts:
@@ -738,6 +867,7 @@ async def run_async_fetch(
                     timings_s=timings,
                     period_start=req.period_start,
                     period_end=req.period_end,
+                    diagnostics=diag,
                 )
         elif stage.owns_dir:
             shutil.rmtree(stage.root, ignore_errors=True)
@@ -752,4 +882,5 @@ async def run_async_fetch(
             skipped=stage.skipped,
             errors=stage.errors,
             timings_s=dict(timings),
+            diagnostics=diag,
         )

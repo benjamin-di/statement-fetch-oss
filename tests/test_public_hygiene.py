@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_PYTHON_FILES = [
     ROOT / "src/statement_fetch/__init__.py",
     ROOT / "src/statement_fetch/_contracts.py",
+    ROOT / "src/statement_fetch/_diagnostics.py",
     ROOT / "src/statement_fetch/_playwright.py",
     ROOT / "src/statement_fetch/_registry.py",
     ROOT / "src/statement_fetch/_runner.py",

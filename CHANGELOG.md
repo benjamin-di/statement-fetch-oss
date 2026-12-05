@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0] - 2026-12-05
+
+### Added
+- OSS-safe host-boundary diagnostics (`_diagnostics.py`, `FetchResult.diagnostics`, `Stage.note()`) with automatic breadcrumb recording (capped at 25 steps / 4 KiB) and strict URL/token/IBAN/path redaction.
+- Opt-in local CLI `--debug-dir` flag for writing redacted failure diagnostic bundles and `-v`/`--verbose` log level control.
+
+### Fixed
+- Emitted `[provider] stage=...` progress markers to stderr even when `--json` is passed (unless `--quiet`).
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v1.1.0`.
+
 ## [1.1.0] - 2026-12-05
 
 ### Changed

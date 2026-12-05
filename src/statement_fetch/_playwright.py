@@ -10,6 +10,7 @@ import shutil
 import socket
 import sys
 import tempfile
+import time
 import weakref
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -30,6 +31,7 @@ from ._contracts import (
     WebTarget,
     WindowClosedError,
 )
+from ._diagnostics import DiagnosticRecorder, redact_text, redact_url_host_path
 from ._runner import allowed_document, fetch_same_origin_bytes
 from ._staging import sanitize_filename
 
@@ -37,19 +39,38 @@ log = logging.getLogger("statement-fetch.playwright")
 
 
 class _NativeLocator:
-    def __init__(self, loc: Any, check_state: Callable[[], None] | None = None) -> None:
+    def __init__(
+        self,
+        loc: Any,
+        check_state: Callable[[], None] | None = None,
+        *,
+        selector: str = "",
+        get_diagnostics: Callable[[], DiagnosticRecorder | None] | None = None,
+    ) -> None:
         self._loc = loc
         self._check_state = check_state
+        self._selector = selector
+        self._get_diagnostics = get_diagnostics
 
     def _check(self) -> None:
         if self._check_state is not None:
             self._check_state()
 
     def first(self) -> _NativeLocator:
-        return _NativeLocator(self._loc.first, self._check_state)
+        return _NativeLocator(
+            self._loc.first,
+            self._check_state,
+            selector=self._selector,
+            get_diagnostics=self._get_diagnostics,
+        )
 
     def nth(self, index: int) -> _NativeLocator:
-        return _NativeLocator(self._loc.nth(int(index)), self._check_state)
+        return _NativeLocator(
+            self._loc.nth(int(index)),
+            self._check_state,
+            selector=self._selector,
+            get_diagnostics=self._get_diagnostics,
+        )
 
     async def count(self) -> int:
         self._check()
@@ -60,7 +81,21 @@ class _NativeLocator:
         kwargs: dict[str, Any] = {"timeout": timeout_ms}
         if force:
             kwargs["force"] = True
-        await self._loc.click(**kwargs)
+        rec = self._get_diagnostics() if self._get_diagnostics is not None else None
+        t0 = time.monotonic()
+        try:
+            await self._loc.click(**kwargs)
+        except Exception as exc:
+            if rec is not None:
+                rec.record(
+                    "click",
+                    detail=f"{self._selector} ({exc.__class__.__name__}: {redact_text(str(exc), max_len=80)})",
+                    ok=False,
+                    duration_ms=round((time.monotonic() - t0) * 1000),
+                )
+            raise
+        if rec is not None:
+            rec.record("click", detail=self._selector, duration_ms=round((time.monotonic() - t0) * 1000))
 
     async def fill(self, value: str, *, timeout_ms: int = 10_000) -> None:
         self._check()
@@ -85,15 +120,31 @@ class _NativeLocator:
 
 
 class _NativeFrameLocator:
-    def __init__(self, fl: Any, check_state: Callable[[], None] | None = None) -> None:
+    def __init__(
+        self,
+        fl: Any,
+        check_state: Callable[[], None] | None = None,
+        *,
+        get_diagnostics: Callable[[], DiagnosticRecorder | None] | None = None,
+    ) -> None:
         self._fl = fl
         self._check_state = check_state
+        self._get_diagnostics = get_diagnostics
 
     def locator(self, selector: str) -> _NativeLocator:
-        return _NativeLocator(self._fl.locator(selector), self._check_state)
+        return _NativeLocator(
+            self._fl.locator(selector),
+            self._check_state,
+            selector=selector,
+            get_diagnostics=self._get_diagnostics,
+        )
 
     def frame_locator(self, selector: str) -> _NativeFrameLocator:
-        return _NativeFrameLocator(self._fl.frame_locator(selector), self._check_state)
+        return _NativeFrameLocator(
+            self._fl.frame_locator(selector),
+            self._check_state,
+            get_diagnostics=self._get_diagnostics,
+        )
 
 
 class _NativeKeyboard:
@@ -128,6 +179,7 @@ class NativePage:
         allowed_hosts: tuple[str, ...] = (),
         auto_focus: bool = False,
         download_scope: Callable[[], Any] | None = None,
+        diagnostics: DiagnosticRecorder | None = None,
     ) -> None:
         self._page = page
         self._download_dir = Path(download_dir)
@@ -137,10 +189,26 @@ class NativePage:
         self._dl_seq = 0
         self.auto_focus = bool(auto_focus)
         self._download_scope = download_scope
+        self._diagnostics: DiagnosticRecorder | None = diagnostics
+        self._sync_url()
+
+    def attach_diagnostics(self, recorder: DiagnosticRecorder | None) -> None:
+        self._diagnostics = recorder
+        self._sync_url()
+
+    def _get_diagnostics(self) -> DiagnosticRecorder | None:
+        return self._diagnostics
+
+    def _sync_url(self) -> None:
+        if self._diagnostics is not None:
+            raw_url = str(getattr(self._page, "url", "") or "")
+            if raw_url:
+                self._diagnostics.set_url(raw_url)
 
     def bind_page(self, page: Any) -> None:
         self._page = page
         self._has_isolated_ctx = _supports_isolated_context(page)
+        self._sync_url()
 
     async def show_tab(self) -> None:
         self._check_state()
@@ -159,11 +227,34 @@ class NativePage:
 
     async def url(self) -> str:
         self._check_state()
-        return str(self._page.url or "")
+        cur = str(self._page.url or "")
+        if self._diagnostics is not None and cur:
+            self._diagnostics.set_url(cur)
+        return cur
 
     async def goto(self, url: str, *, wait_until: str = "domcontentloaded", timeout_ms: int = 25_000) -> None:
         self._check_state()
-        await self._page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+        t0 = time.monotonic()
+        target_redacted = redact_url_host_path(url)
+        try:
+            await self._page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+        except Exception as exc:
+            if self._diagnostics is not None:
+                self._diagnostics.record(
+                    "goto",
+                    detail=f"{target_redacted} ({exc.__class__.__name__}: {redact_text(str(exc), max_len=80)})",
+                    ok=False,
+                    duration_ms=round((time.monotonic() - t0) * 1000),
+                    url=str(getattr(self._page, "url", "") or url),
+                )
+            raise
+        if self._diagnostics is not None:
+            self._diagnostics.record(
+                "goto",
+                detail=target_redacted,
+                duration_ms=round((time.monotonic() - t0) * 1000),
+                url=str(getattr(self._page, "url", "") or url),
+            )
 
     async def evaluate(self, expression: str, arg: Any = None, *, timeout_s: float = 60.0) -> Any:
         self._check_state()
@@ -173,17 +264,57 @@ class NativePage:
             if arg is None
             else self._page.evaluate(expression, arg, **kwargs)
         )
-        return await asyncio.wait_for(coro, timeout=timeout_s)
+        t0 = time.monotonic()
+        try:
+            return await asyncio.wait_for(coro, timeout=timeout_s)
+        except Exception as exc:
+            if self._diagnostics is not None:
+                self._diagnostics.record(
+                    "evaluate",
+                    detail=f"{exc.__class__.__name__}: {redact_text(str(exc), max_len=100)}",
+                    ok=False,
+                    duration_ms=round((time.monotonic() - t0) * 1000),
+                    url=str(getattr(self._page, "url", "") or ""),
+                )
+            raise
 
     def locator(self, selector: str) -> Locator:
-        return _NativeLocator(self._page.locator(selector), self._check_state)
+        return _NativeLocator(
+            self._page.locator(selector),
+            self._check_state,
+            selector=selector,
+            get_diagnostics=self._get_diagnostics,
+        )
 
     def frame_locator(self, selector: str) -> FrameLocator:
-        return _NativeFrameLocator(self._page.frame_locator(selector), self._check_state)
+        return _NativeFrameLocator(
+            self._page.frame_locator(selector),
+            self._check_state,
+            get_diagnostics=self._get_diagnostics,
+        )
 
     async def wait_for_selector(self, selector: str, *, timeout_ms: int = 15_000) -> None:
         self._check_state()
-        await self._page.wait_for_selector(selector, timeout=timeout_ms)
+        t0 = time.monotonic()
+        try:
+            await self._page.wait_for_selector(selector, timeout=timeout_ms)
+        except Exception as exc:
+            if self._diagnostics is not None:
+                self._diagnostics.record(
+                    "wait_for_selector",
+                    detail=f"{selector} ({exc.__class__.__name__}: {redact_text(str(exc), max_len=80)})",
+                    ok=False,
+                    duration_ms=round((time.monotonic() - t0) * 1000),
+                    url=str(getattr(self._page, "url", "") or ""),
+                )
+            raise
+        if self._diagnostics is not None:
+            self._diagnostics.record(
+                "wait_for_selector",
+                detail=selector,
+                duration_ms=round((time.monotonic() - t0) * 1000),
+                url=str(getattr(self._page, "url", "") or ""),
+            )
 
     async def sleep(self, seconds: float) -> None:
         await asyncio.sleep(max(0.0, float(seconds)))
@@ -214,91 +345,111 @@ class NativePage:
         self._check_state()
         self._dl_seq += 1
         seq = self._dl_seq
+        t0 = time.monotonic()
+        trig_label = f"click:{trigger.selector}" if isinstance(trigger, Click) else "evaluate"
         scope_cm = self._download_scope() if self._download_scope is not None else contextlib.nullcontext()
-        async with scope_cm:
-            trigger_done = False
-            dl_popups: list[Any] = []
-            can_listen_events = hasattr(self._page, "on") and hasattr(self._page, "remove_listener")
-            try:
-                if can_listen_events:
-                    loop = asyncio.get_running_loop()
-                    dl_future: asyncio.Future[Any] = loop.create_future()
-                    dl_source_popups: list[Any] = []
-                    seen_popups: set[int] = set()
+        try:
+            async with scope_cm:
+                trigger_done = False
+                dl_popups: list[Any] = []
+                can_listen_events = hasattr(self._page, "on") and hasattr(self._page, "remove_listener")
+                try:
+                    if can_listen_events:
+                        loop = asyncio.get_running_loop()
+                        dl_future: asyncio.Future[Any] = loop.create_future()
+                        dl_source_popups: list[Any] = []
+                        seen_popups: set[int] = set()
 
-                    def _on_download(dl_obj: Any, source_popup: Any = None) -> None:
-                        if not dl_future.done():
-                            if source_popup is not None:
-                                dl_source_popups.append(source_popup)
-                            dl_future.set_result(dl_obj)
+                        def _on_download(dl_obj: Any, source_popup: Any = None) -> None:
+                            if not dl_future.done():
+                                if source_popup is not None:
+                                    dl_source_popups.append(source_popup)
+                                dl_future.set_result(dl_obj)
 
-                    def _on_main_dl(dl_obj: Any) -> None:
-                        _on_download(dl_obj, None)
+                        def _on_main_dl(dl_obj: Any) -> None:
+                            _on_download(dl_obj, None)
 
-                    def _on_popup(pop_page: Any) -> None:
-                        if id(pop_page) in seen_popups or pop_page is self._page:
-                            return
-                        seen_popups.add(id(pop_page))
-                        dl_popups.append(pop_page)
-                        if hasattr(pop_page, "on"):
-                            pop_page.on("download", lambda d, _p=pop_page: _on_download(d, _p))
+                        def _on_popup(pop_page: Any) -> None:
+                            if id(pop_page) in seen_popups or pop_page is self._page:
+                                return
+                            seen_popups.add(id(pop_page))
+                            dl_popups.append(pop_page)
+                            if hasattr(pop_page, "on"):
+                                pop_page.on("download", lambda d, _p=pop_page: _on_download(d, _p))
 
-                    ctx_obj = getattr(self._page, "context", None)
-                    listen_ctx = (
-                        ctx_obj is not None
-                        and hasattr(ctx_obj, "on")
-                        and hasattr(ctx_obj, "remove_listener")
-                    )
-                    self._page.on("download", _on_main_dl)
-                    self._page.on("popup", _on_popup)
-                    if listen_ctx and ctx_obj is not None:
-                        ctx_obj.on("page", _on_popup)
-                    try:
-                        await self._run_download_trigger(trigger, timeout_s=timeout_s)
-                        trigger_done = True
-                        dl = await asyncio.wait_for(dl_future, timeout=max(1.0, float(timeout_s)))
-                    finally:
-                        with contextlib.suppress(Exception):
-                            self._page.remove_listener("download", _on_main_dl)
-                        with contextlib.suppress(Exception):
-                            self._page.remove_listener("popup", _on_popup)
+                        ctx_obj = getattr(self._page, "context", None)
+                        listen_ctx = (
+                            ctx_obj is not None
+                            and hasattr(ctx_obj, "on")
+                            and hasattr(ctx_obj, "remove_listener")
+                        )
+                        self._page.on("download", _on_main_dl)
+                        self._page.on("popup", _on_popup)
                         if listen_ctx and ctx_obj is not None:
+                            ctx_obj.on("page", _on_popup)
+                        try:
+                            await self._run_download_trigger(trigger, timeout_s=timeout_s)
+                            trigger_done = True
+                            dl = await asyncio.wait_for(dl_future, timeout=max(1.0, float(timeout_s)))
+                        finally:
                             with contextlib.suppress(Exception):
-                                ctx_obj.remove_listener("page", _on_popup)
-                else:
-                    async with self._page.expect_download(timeout=int(max(1.0, timeout_s) * 1000)) as dl_info:
-                        await self._run_download_trigger(trigger, timeout_s=timeout_s)
-                        trigger_done = True
-                    dl = await asyncio.wait_for(dl_info.value, timeout=timeout_s)
-            except Exception as exc:
-                if trigger_done and (isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or type(exc).__name__ == "TimeoutError"):
-                    raise DownloadTimeoutError(f"Timed out waiting for download ({suffixes or 'any'}) after {timeout_s}s") from exc
-                raise
+                                self._page.remove_listener("download", _on_main_dl)
+                            with contextlib.suppress(Exception):
+                                self._page.remove_listener("popup", _on_popup)
+                            if listen_ctx and ctx_obj is not None:
+                                with contextlib.suppress(Exception):
+                                    ctx_obj.remove_listener("page", _on_popup)
+                    else:
+                        async with self._page.expect_download(timeout=int(max(1.0, timeout_s) * 1000)) as dl_info:
+                            await self._run_download_trigger(trigger, timeout_s=timeout_s)
+                            trigger_done = True
+                        dl = await asyncio.wait_for(dl_info.value, timeout=timeout_s)
+                except Exception as exc:
+                    if trigger_done and (isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or type(exc).__name__ == "TimeoutError"):
+                        raise DownloadTimeoutError(f"Timed out waiting for download ({suffixes or 'any'}) after {timeout_s}s") from exc
+                    raise
 
-            popups_to_close = dl_source_popups if can_listen_events and dl_source_popups else dl_popups
-            raw_suggested = str(getattr(dl, "suggested_filename", "") or f"download-{seq}.bin")
-            try:
-                suggested = sanitize_filename(raw_suggested)
-            except ValueError:
-                suggested = f"download-{seq}.bin"
-            if suffixes and not any(suggested.lower().endswith(s.lower()) for s in suffixes):
-                if hasattr(dl, "delete"):
-                    with contextlib.suppress(Exception):
-                        await dl.delete()
-                for pop in popups_to_close:
-                    with contextlib.suppress(Exception):
-                        if not pop.is_closed():
-                            await pop.close()
-                raise DownloadMismatchError(f"Downloaded file {suggested!r} did not match expected suffixes {suffixes!r}")
-            dest = self._download_dir / f"{seq:03d}-{suggested}"
-            try:
-                await asyncio.wait_for(dl.save_as(str(dest)), timeout=timeout_s)
-            finally:
-                for pop in popups_to_close:
-                    with contextlib.suppress(Exception):
-                        if not pop.is_closed():
-                            await pop.close()
-            return dest
+                popups_to_close = dl_source_popups if can_listen_events and dl_source_popups else dl_popups
+                raw_suggested = str(getattr(dl, "suggested_filename", "") or f"download-{seq}.bin")
+                try:
+                    suggested = sanitize_filename(raw_suggested)
+                except ValueError:
+                    suggested = f"download-{seq}.bin"
+                if suffixes and not any(suggested.lower().endswith(s.lower()) for s in suffixes):
+                    if hasattr(dl, "delete"):
+                        with contextlib.suppress(Exception):
+                            await dl.delete()
+                    for pop in popups_to_close:
+                        with contextlib.suppress(Exception):
+                            if not pop.is_closed():
+                                await pop.close()
+                    raise DownloadMismatchError(f"Downloaded file {suggested!r} did not match expected suffixes {suffixes!r}")
+                dest = self._download_dir / f"{seq:03d}-{suggested}"
+                try:
+                    await asyncio.wait_for(dl.save_as(str(dest)), timeout=timeout_s)
+                finally:
+                    for pop in popups_to_close:
+                        with contextlib.suppress(Exception):
+                            if not pop.is_closed():
+                                await pop.close()
+                if self._diagnostics is not None:
+                    self._diagnostics.record(
+                        "download",
+                        detail=f"{trig_label} -> {Path(suggested).suffix or 'file'}",
+                        duration_ms=round((time.monotonic() - t0) * 1000),
+                        url=str(getattr(self._page, "url", "") or ""),
+                    )
+                return dest
+        except Exception as exc:
+            if self._diagnostics is not None:
+                self._diagnostics.record(
+                    "download",
+                    detail=f"{trig_label} ({exc.__class__.__name__}: {redact_text(str(exc), max_len=80)})",
+                    ok=False,
+                    duration_ms=round((time.monotonic() - t0) * 1000),
+                    url=str(getattr(self._page, "url", "") or ""),
+                )
+            raise
 
     async def fetch_bytes(
         self,
