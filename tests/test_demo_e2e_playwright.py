@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import threading
 from datetime import date
 from http import HTTPStatus
@@ -36,8 +37,11 @@ def _browser_factories() -> list[tuple[str, Any]]:
 
 
 def _run_with_available_browser(coro_fn):
+    require_browser = os.environ.get("SF_TEST_BROWSER", "").strip().lower() == "chromium"
     factories = _browser_factories()
     if not factories:
+        if require_browser:
+            pytest.fail("SF_TEST_BROWSER=chromium is set, but neither playwright nor patchright is installed")
         pytest.skip("neither playwright nor patchright is installed")
     last_missing: str | None = None
     for _name, factory in factories:
@@ -49,7 +53,9 @@ def _run_with_available_browser(coro_fn):
                 last_missing = msg
                 continue
             raise
-    pytest.skip(f"Chromium binary unavailable in test environment: {last_missing}")
+    if require_browser:
+        pytest.fail(f"SF_TEST_BROWSER=chromium is set, but Chromium binary is unavailable: {last_missing}")
+    pytest.skip("Chromium binary unavailable in test environment")
 
 
 def test_example_bank_real_playwright_against_demo_portal(tmp_path: Path):
@@ -306,14 +312,22 @@ def test_playwright_cdp_host_guard_redirects_downloads_and_window_close():
 
 
 def _find_installed_chromium_executable(pw: Any) -> str:
+    import os
+
     exe = Path(pw.chromium.executable_path)
     if exe.is_file():
         return str(exe)
-    cache_dir = Path.home() / ".cache" / "ms-playwright"
-    if cache_dir.is_dir():
-        candidates = sorted(cache_dir.glob("chromium-*/chrome-linux*/chrome"))
-        if candidates:
-            return str(candidates[-1])
+    cache_roots: list[Path] = []
+    for env_key in ("PLAYWRIGHT_BROWSERS_PATH", "CI_BROWSER_CACHE"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw and raw != "0":
+            cache_roots.append(Path(raw))
+    cache_roots.append(Path.home() / ".cache" / "ms-playwright")
+    for cache_dir in cache_roots:
+        if cache_dir.is_dir():
+            candidates = sorted(cache_dir.glob("chromium-*/chrome-linux*/chrome"))
+            if candidates:
+                return str(candidates[-1])
     raise RuntimeError(f"Executable doesn't exist at {exe}")
 
 
@@ -380,6 +394,9 @@ def test_chrome_profile_host_and_cdp_attach_real_chromium_e2e(tmp_path: Path):
                     "--no-default-browser-check",
                     "--no-sandbox",
                     "--disable-dev-shm-usage",
+                    "--no-proxy-server",
+                    "--password-store=basic",
+                    "--use-mock-keychain",
                     "--headless=new",
                     "about:blank",
                 ],

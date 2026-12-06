@@ -37,8 +37,8 @@ def validate_csv(path: Path) -> ValidationResult:
     if stripped.startswith(("<", "{", "[")):
         return ValidationResult(valid=False, kind="csv", error="file looks like HTML/XML or JSON, not CSV")
     first_line = next((ln for ln in stripped.splitlines() if ln.strip()), "")
-    delim = next((d for d in (",", ";", "\t") if d in first_line), "")
-    if not delim:
+    delim = max((",", ";", "\t"), key=lambda d: first_line.count(d))
+    if first_line.count(delim) == 0:
         return ValidationResult(valid=False, kind="csv", error="CSV header missing delimiter")
     rows = [r for r in csv.reader(io.StringIO(text), delimiter=delim) if any(cell.strip() for cell in r)]
     if not rows or len(rows[0]) < 2:

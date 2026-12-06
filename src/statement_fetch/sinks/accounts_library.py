@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import mimetypes
 import os
 import urllib.error
@@ -111,9 +112,12 @@ class AccountsLibrarySink:
         run_id = str(cfg.get("run_id") or "").strip()
         raw_timeout = str(cfg.get("timeout") or "60").strip()
         try:
-            timeout_s = max(1.0, float(raw_timeout))
+            parsed_timeout = float(raw_timeout)
         except ValueError as exc:
             raise ValueError(f"Invalid accounts-library sink timeout: {raw_timeout!r}") from exc
+        if not math.isfinite(parsed_timeout):
+            raise ValueError(f"Invalid accounts-library sink timeout: {raw_timeout!r}")
+        timeout_s = max(1.0, parsed_timeout)
         return {
             "endpoint": endpoint,
             "token": token,

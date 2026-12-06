@@ -2,6 +2,34 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.3.1] - 2026-12-06
+
+### Fixed
+- Synced public overlay changelog and package metadata with `2.2.x` and `2.3.0` releases.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v2.3.0` and `v2.1.0`.
+
+## [2.3.0] - 2026-12-06
+
+### Added
+- Fetch-time `existing_keys` skip contract (`FetchRequest.existing_keys`, `Stage.is_known_existing()` / `Stage.skip_known_existing()`, `already_held:` exhausted skip prefix, and `--existing-keys` / `--existing-keys-file` CLI flags).
+- Authoritative statement period verification (`ValidationResult.statement_from` / `ValidationResult.statement_to`) in `Stage.add()` and `Stage.reuse_existing()` that fails closed on period mismatches without restricting observed transaction `date_from` / `date_to` bounds.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v2.2.x` and `v2.1.0`.
+
+## [2.2.0] - 2026-12-06
+
+### Changed
+- Hardened safety boundaries across core staging, hosts, and sinks and removed dead helper modules.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v2.1.0`.
+
 ## [2.1.0] - 2026-12-06
 
 ### Changed

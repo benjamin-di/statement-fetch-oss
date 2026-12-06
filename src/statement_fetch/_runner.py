@@ -31,6 +31,7 @@ from ._contracts import (
     SessionClosedError,
     Target,
     TargetResolvingProvider,
+    WebTarget,
     allowed_document_url,
     validate_target,
 )
@@ -99,7 +100,7 @@ def parse_provider_options(
         if ospec.type == "bool":
             if isinstance(val, bool):
                 opts[key] = val
-            elif isinstance(val, str):
+            elif not strict and isinstance(val, str):
                 low = val.strip().lower()
                 if low in _BOOL_TRUE:
                     opts[key] = True
@@ -362,14 +363,21 @@ async def evaluate_large_json(
         "  const __val = await __fn(__arg);\n"
         "  if (__val === undefined || __val === null) return __val;\n"
         "  const __raw = JSON.stringify(__val);\n"
-        f"  if (typeof __raw !== 'string' || new TextEncoder().encode(__raw).length <= {int(chunk_size)}) return __val;\n"
+        "  if (typeof __raw !== 'string') return __val;\n"
+        "  const __byteLen = new TextEncoder().encode(__raw).length;\n"
+        f"  if (__byteLen > {int(max_bytes)}) return {{ __sfChunkedTooLarge: true, byteLen: __byteLen }};\n"
+        f"  if (__byteLen <= {int(chunk_size)}) return __val;\n"
         "  const __key = 'j_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);\n"
         "  globalThis.__sfFetchBuf = globalThis.__sfFetchBuf || Object.create(null);\n"
         "  globalThis.__sfFetchBuf[__key] = __raw;\n"
-        "  return { __sfChunkedJson: true, key: __key, totalLen: __raw.length };\n"
+        "  return { __sfChunkedJson: true, key: __key, totalLen: __raw.length, byteLen: __byteLen };\n"
         "}"
     )
     res = await page.evaluate(wrapped, arg, timeout_s=timeout_s)
+    if isinstance(res, dict) and res.get("__sfChunkedTooLarge"):
+        raise RuntimeError(
+            f"evaluate_large_json payload exceeds max_bytes ({int(res.get('byteLen') or 0)} > {max_bytes})"
+        )
     if isinstance(res, dict) and res.get("__sfChunkedJson") and res.get("key"):
         # Each UTF-16 code unit encodes to at most 3 UTF-8 bytes (or 4 for surrogate pairs,
         # which consume 2 UTF-16 units -> <=2 UTF-8 bytes per unit), so chunk_size // 3
@@ -384,6 +392,10 @@ async def evaluate_large_json(
             timeout_s=timeout_s,
             label="evaluate_large_json",
         )
+        if len(raw_json.encode("utf-8")) > max_bytes:
+            raise RuntimeError(
+                f"evaluate_large_json payload exceeds max_bytes ({len(raw_json.encode('utf-8'))} > {max_bytes})"
+            )
         return json.loads(raw_json)
     return res
 
@@ -515,15 +527,25 @@ async def run_authenticated_session(
 
         t_login = time.monotonic()
         deadline = t_login + max(0.5, valid_timeout)
-        if isinstance(session, LoginWaiter):
-            async def _check_logged_in() -> bool:
-                return bool(await provider.is_logged_in(session))
+        allowed_web_hosts = target.allowed_hosts if isinstance(target, WebTarget) else ()
 
+        async def _guarded_is_logged_in() -> bool:
+            return bool(await provider.is_logged_in(session))
+
+        if isinstance(session, LoginWaiter):
             raw_post_login = getattr(provider, "is_post_login_url", None)
-            post_login_fn = raw_post_login if callable(raw_post_login) else None
+            if callable(raw_post_login):
+                if allowed_web_hosts:
+                    def _guarded_post_login(url: str) -> bool:
+                        return allowed_document_url(url, hosts=allowed_web_hosts) and bool(raw_post_login(url))
+                    post_login_fn: Any = _guarded_post_login
+                else:
+                    post_login_fn = raw_post_login
+            else:
+                post_login_fn = None
             try:
                 waited_ok = await session.wait_for_login(
-                    _check_logged_in,
+                    _guarded_is_logged_in,
                     display_name=provider.spec.display_name,
                     timeout_s=valid_timeout,
                     poll_interval=poll_interval,
@@ -540,7 +562,7 @@ async def run_authenticated_session(
             can_auto_focus = callable(show_tab_fn) and bool(getattr(session, "auto_focus", False))
             if can_auto_focus:
                 try:
-                    if await asyncio.wait_for(provider.is_logged_in(session), timeout=min(15.0, valid_timeout)):
+                    if await asyncio.wait_for(_guarded_is_logged_in(), timeout=min(15.0, valid_timeout)):
                         logged_in = True
                 except (asyncio.CancelledError, SessionClosedError):
                     raise
@@ -560,7 +582,7 @@ async def run_authenticated_session(
                         suffix = f" (last is_logged_in error: {last_poll_error})" if last_poll_error else ""
                         raise LoginTimeoutError(f"Login timed out after {int(valid_timeout)}s{suffix}")
                     try:
-                        if await asyncio.wait_for(provider.is_logged_in(session), timeout=min(15.0, remaining)):
+                        if await asyncio.wait_for(_guarded_is_logged_in(), timeout=min(15.0, remaining)):
                             logged_in = True
                             break
                     except (asyncio.CancelledError, SessionClosedError):
@@ -656,6 +678,7 @@ async def run_async_fetch(
         options=normalized_opts,
         login_timeout_s=req.login_timeout_s,
         skip_existing=req.skip_existing,
+        existing_keys=req.existing_keys,
     )
     t0 = time.monotonic()
     timings: dict[str, float] = {}
@@ -663,7 +686,13 @@ async def run_async_fetch(
     target = resolve_provider_target(provider, effective_req)
     _validate_host_target_compatibility(provider, host, target)
     try:
-        stage = Stage(provider.spec.id, stage_dir=stage_dir, spec=provider.spec, skip_existing=req.skip_existing)
+        stage = Stage(
+            provider.spec.id,
+            stage_dir=stage_dir,
+            spec=provider.spec,
+            skip_existing=req.skip_existing,
+            existing_keys=req.existing_keys,
+        )
         stage.attach_diagnostics(recorder)
     except Exception as exc:
         recorder.set_error(exc)

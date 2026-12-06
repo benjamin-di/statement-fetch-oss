@@ -36,12 +36,9 @@ PUBLIC_PYTHON_FILES = [
 PRIVATE_MODULES = frozenset({
     "_agent_device",
     "_browse",
-    "_http",
     "_script_page",
     "_window_runner",
     "login_service",
-    "maps",
-    "provenance",
     "recorder",
     "validators",
 })

@@ -327,6 +327,8 @@ def write_debug_bundle(
 ) -> Path:
     """Write redacted local debug artifacts (`diagnostics.json` + optional structural snapshot) with 0o700/0o600 perms."""
     target_dir = Path(debug_dir)
+    if target_dir.is_symlink():
+        raise ValueError(f"Refusing to write debug bundle to symlink directory: {target_dir}")
     target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(target_dir, 0o700)
     write_private_text_atomic(

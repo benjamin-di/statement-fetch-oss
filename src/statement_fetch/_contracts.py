@@ -320,6 +320,8 @@ class ValidationResult:
     rows: int = 0
     date_from: str = ""
     date_to: str = ""
+    statement_from: str = ""
+    statement_to: str = ""
     currency: str = ""
     error: str = ""
 
@@ -527,6 +529,7 @@ class FetchRequest:
     options: dict[str, Any] = field(default_factory=dict)
     login_timeout_s: float = 600.0
     skip_existing: bool = False
+    existing_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

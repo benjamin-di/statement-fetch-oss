@@ -9,7 +9,7 @@ import os
 import re
 import secrets
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
@@ -27,10 +27,50 @@ _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,180}$")
 _RESERVED_STAGE_NAMES = frozenset({"manifest.json"})
 _EXHAUSTED_SKIP_EXACT = frozenset({"empty"})
 _EXHAUSTED_SKIP_PREFIXES = (
+    "already_held:",
     "empty:",
     "existing:",
     "filtered_out:",
 )
+_CANONICAL_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_CANONICAL_MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
+_CANONICAL_QUARTER_RE = re.compile(r"^(\d{4})-Q([1-4])$")
+
+
+def _check_authoritative_period(period: str, val: ValidationResult) -> str:
+    """Verify authoritative `statement_to`/`statement_from` against canonical `period` tags.
+
+    Returns an empty string when matching or inapplicable, or a `period_mismatch:...` error string.
+    Observed transaction dates (`date_from`/`date_to`) are intentionally never checked here.
+    """
+    if not val.valid:
+        return ""
+    auth_raw = (val.statement_to or val.statement_from or "").strip()
+    if not auth_raw or not _CANONICAL_ISO_DATE_RE.fullmatch(auth_raw):
+        return ""
+    p = (period or "").strip()
+    if _CANONICAL_MONTH_RE.fullmatch(p):
+        if auth_raw[:7] != p:
+            return f"period_mismatch:{p}:got_{auth_raw}"
+        return ""
+    m_q = _CANONICAL_QUARTER_RE.fullmatch(p)
+    if m_q:
+        expected_ym = f"{int(m_q.group(1)):04d}-{int(m_q.group(2)) * 3:02d}"
+        if auth_raw[:7] != expected_ym:
+            return f"period_mismatch:{p}:got_{auth_raw}"
+        return ""
+    if _CANONICAL_ISO_DATE_RE.fullmatch(p):
+        if auth_raw != p:
+            return f"period_mismatch:{p}:got_{auth_raw}"
+        return ""
+    return ""
+
+
+def _normalize_existing_key(name: str) -> str:
+    raw = str(name or "").strip()
+    if not raw:
+        return ""
+    return Path(raw).name.lower()
 
 
 def sha256_file(path: Path) -> str:
@@ -131,17 +171,23 @@ class Stage:
         *,
         spec: ProviderSpec | None = None,
         skip_existing: bool = False,
+        existing_keys: Iterable[str] = (),
     ) -> None:
         self.provider_id = provider_id
         self.spec = spec
         self._skip_existing = bool(skip_existing)
+        self._existing_keys: set[str] = set()
+        self.add_existing_keys(existing_keys)
         self.owns_dir = stage_dir is None
         if stage_dir is None:
             raw = Path(tempfile.mkdtemp(prefix=f"sf-{provider_id}-"))
             os.chmod(raw, 0o700)
             self.root = raw.resolve()
         else:
+            if stage_dir.is_symlink():
+                raise ValueError(f"Refusing to use symlink stage directory: {stage_dir}")
             stage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(stage_dir, 0o700)
             self.root = stage_dir.resolve()
         self._artifacts: list[Artifact] = []
         self._skipped: list[dict[str, str]] = []
@@ -162,6 +208,35 @@ class Stage:
         rec = self._diagnostics
         if rec is not None and hasattr(rec, "record"):
             rec.record(step, detail=detail)
+
+    def add_existing_keys(self, keys: Iterable[str]) -> None:
+        """Register known-existing artifact basenames for fetch-time skipping."""
+        for key in keys:
+            norm = _normalize_existing_key(key)
+            if norm:
+                self._existing_keys.add(norm)
+
+    def is_known_existing(self, filename: str) -> bool:
+        """Return True when `filename`'s basename matches a known-existing key (case-insensitive)."""
+        if not self._existing_keys:
+            return False
+        norm = _normalize_existing_key(filename)
+        if not norm:
+            return False
+        if norm in self._existing_keys:
+            return True
+        try:
+            safe = sanitize_filename(filename).lower()
+        except ValueError:
+            return False
+        return safe in self._existing_keys
+
+    def skip_known_existing(self, artifact_id: str, filename: str) -> bool:
+        """Record an exhausted `already_held:<basename>` skip and return True if `filename` is known existing."""
+        if not self.is_known_existing(filename):
+            return False
+        self.skip(artifact_id, f"already_held:{Path(filename).name}", exhausted=True)
+        return True
 
     @property
     def artifacts(self) -> tuple[Artifact, ...]:
@@ -191,6 +266,7 @@ class Stage:
         meta: Mapping[str, str] | None = None,
         validator: ValidatorFn | None = None,
         move: bool = True,
+        content_addressed: bool | None = None,
     ) -> Artifact:
         raw_src = Path(src)
         if raw_src.is_symlink():
@@ -206,7 +282,7 @@ class Stage:
         if dest.parent != self.root:
             raise ValueError(f"Staged path escapes stage root: {safe_name!r}")
         if dest.exists():
-            if self._skip_existing:
+            if self._skip_existing and not any(a.name == safe_name for a in self._artifacts):
                 reused = self.reuse_existing(
                     safe_name,
                     artifact_id=artifact_id,
@@ -215,6 +291,7 @@ class Stage:
                     currency=currency,
                     meta=meta,
                     validator=validator,
+                    content_addressed=content_addressed,
                 )
                 if reused is not None:
                     if move and src_path != dest:
@@ -224,12 +301,13 @@ class Stage:
                 raise FileExistsError(f"Staged artifact already exists (refusing overwrite): {safe_name!r}")
 
         eff_validator = validator
-        content_addressed: bool | None = None
+        eff_content_addressed: bool | None = content_addressed
         if self.spec is not None:
             amap = self.spec.artifact_map()
             if artifact_id not in amap:
                 raise ValueError(f"Undeclared artifact_id {artifact_id!r} for provider {self.spec.id!r}")
-            content_addressed = amap[artifact_id].content_addressed
+            if eff_content_addressed is None:
+                eff_content_addressed = amap[artifact_id].content_addressed
             if eff_validator is None:
                 eff_validator = amap[artifact_id].validator
 
@@ -247,6 +325,19 @@ class Stage:
                     wf.write(chunk)
                     size_bytes += len(chunk)
             val = eff_validator(tmp) if eff_validator is not None else ValidationResult(valid=size_bytes > 0)
+            period_err = _check_authoritative_period(period, val)
+            if period_err:
+                val = ValidationResult(
+                    valid=False,
+                    kind=val.kind,
+                    rows=val.rows,
+                    date_from=val.date_from,
+                    date_to=val.date_to,
+                    statement_from=val.statement_from,
+                    statement_to=val.statement_to,
+                    currency=val.currency,
+                    error=period_err,
+                )
             publish_exclusive_file(tmp, dest)
         except BaseException:
             tmp.unlink(missing_ok=True)
@@ -270,7 +361,7 @@ class Stage:
             observed_start=val.date_from,
             observed_end=val.date_to,
             meta={str(k): str(v) for k, v in (meta or {}).items() if str(v)},
-            content_addressed=content_addressed,
+            content_addressed=eff_content_addressed,
             rows=val.rows if val.rows is not None else None,
         )
         self._artifacts.append(art)
@@ -289,11 +380,19 @@ class Stage:
         currency: str = "",
         meta: Mapping[str, str] | None = None,
         validator: ValidatorFn | None = None,
+        content_addressed: bool | None = None,
     ) -> Artifact | None:
         """Validate and register an already-staged file in `stage.root` (for `--skip-existing` reruns)."""
         safe_name = sanitize_filename(filename)
+        if self.spec is not None and artifact_id not in self.spec.artifact_map():
+            raise ValueError(f"Undeclared artifact_id {artifact_id!r} for provider {self.spec.id!r}")
         for existing in self._artifacts:
             if existing.name == safe_name:
+                if existing.artifact_id != artifact_id:
+                    raise FileExistsError(
+                        f"Staged artifact {safe_name!r} already registered for artifact_id {existing.artifact_id!r}, "
+                        f"cannot reuse for {artifact_id!r}"
+                    )
                 return existing
         raw_dest = self.root / safe_name
         if raw_dest.is_symlink():
@@ -302,17 +401,19 @@ class Stage:
         if dest.parent != self.root or not dest.is_file():
             return None
         eff_validator = validator
-        content_addressed: bool | None = None
+        eff_content_addressed: bool | None = content_addressed
         if self.spec is not None:
             amap = self.spec.artifact_map()
             if artifact_id not in amap:
                 raise ValueError(f"Undeclared artifact_id {artifact_id!r} for provider {self.spec.id!r}")
-            content_addressed = amap[artifact_id].content_addressed
+            if eff_content_addressed is None:
+                eff_content_addressed = amap[artifact_id].content_addressed
             if eff_validator is None:
                 eff_validator = amap[artifact_id].validator
         size_bytes = dest.stat().st_size
         val = eff_validator(dest) if eff_validator is not None else ValidationResult(valid=size_bytes > 0)
-        if not val.valid:
+        period_err = _check_authoritative_period(period, val)
+        if not val.valid or period_err:
             # Remove the invalid prior staged file so the provider can re-download and re-stage cleanly.
             dest.unlink(missing_ok=True)
             return None
@@ -330,7 +431,7 @@ class Stage:
             observed_start=val.date_from,
             observed_end=val.date_to,
             meta={str(k): str(v) for k, v in (meta or {}).items() if str(v)},
-            content_addressed=content_addressed,
+            content_addressed=eff_content_addressed,
             rows=val.rows if val.rows is not None else None,
         )
         self._artifacts.append(art)
@@ -380,7 +481,10 @@ class Stage:
         for idx, art in enumerate(self._artifacts):
             if art.name != old_name:
                 continue
-            new_path = (self.root / safe_new).resolve()
+            raw_new = self.root / safe_new
+            if raw_new.is_symlink():
+                raise ValueError(f"Refusing to rename over symlink destination: {safe_new!r}")
+            new_path = raw_new.resolve()
             if new_path.parent != self.root:
                 raise ValueError(f"Renamed path escapes stage root: {safe_new!r}")
             if new_path != art.path:
@@ -507,6 +611,8 @@ class Stage:
         exhausted: bool = True,
         truncated_reason: str = "",
     ) -> None:
+        if self.spec is not None and str(artifact_id) not in self.spec.artifact_map():
+            raise ValueError(f"Undeclared artifact_id {artifact_id!r} for provider {self.spec.id!r}")
         entry: dict[str, Any] = {
             "covered_from": str(covered_from or ""),
             "covered_to": str(covered_to or ""),
@@ -556,7 +662,7 @@ class Stage:
                 truncated_reason=("provider_error" if key_errored else ""),
             )
 
-    def write_manifest(
+    def to_manifest_payload(
         self,
         *,
         timings_s: dict[str, float] | None = None,
@@ -564,8 +670,8 @@ class Stage:
         period_end: date | None = None,
         requested_artifacts: tuple[str, ...] | list[str] | None = None,
         diagnostics: dict[str, Any] | None = None,
-    ) -> Path:
-        manifest_path = self.root / "manifest.json"
+    ) -> dict[str, Any]:
+        """Finalize coverage/status and build the canonical Manifest v1 payload dict."""
         if period_start is not None and period_end is not None:
             default_arts: list[str] = []
             if requested_artifacts is not None:
@@ -611,6 +717,25 @@ class Stage:
             payload["period_start"] = period_start.isoformat()
         if period_end is not None:
             payload["period_end"] = period_end.isoformat()
+        return payload
+
+    def write_manifest(
+        self,
+        *,
+        timings_s: dict[str, float] | None = None,
+        period_start: date | None = None,
+        period_end: date | None = None,
+        requested_artifacts: tuple[str, ...] | list[str] | None = None,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> Path:
+        manifest_path = self.root / "manifest.json"
+        payload = self.to_manifest_payload(
+            timings_s=timings_s,
+            period_start=period_start,
+            period_end=period_end,
+            requested_artifacts=requested_artifacts,
+            diagnostics=diagnostics,
+        )
         write_private_text_atomic(manifest_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
         return manifest_path
 

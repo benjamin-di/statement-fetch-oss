@@ -502,16 +502,28 @@ async def _cancel_tasks(tasks: set[asyncio.Task[Any]]) -> None:
             await asyncio.gather(*pending, return_exceptions=True)
 
 
-async def _run_shielded_cleanup(coro: Any) -> None:
-    """Run a best-effort async cleanup step without letting cancellation abort it mid-flight."""
+async def _run_shielded_cleanup(coro: Any, *, timeout_s: float = 10.0) -> None:
+    """Run a best-effort async cleanup step shielded from cancellation up to `timeout_s`."""
     task = asyncio.ensure_future(coro)
+    deadline = time.monotonic() + max(0.5, float(timeout_s))
     cancelled = False
-    while True:
+    while not task.done():
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+            break
         try:
-            await asyncio.shield(task)
+            await asyncio.wait_for(asyncio.shield(task), timeout=rem)
             break
         except asyncio.CancelledError:
             cancelled = True
+        except (asyncio.TimeoutError, TimeoutError):
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+            break
         except Exception:
             break
     if cancelled:
@@ -550,15 +562,22 @@ async def _attach_cdp_host_guard(
         except Exception:
             pass
 
+    cdp: Any = None
     try:
         cdp = await ctx.new_cdp_session(page)
         if not hasattr(cdp, "on"):
+            if hasattr(cdp, "detach"):
+                with contextlib.suppress(Exception):
+                    await cdp.detach()
             return False
         tree = await cdp.send("Page.getFrameTree")
         main_frame_id = str(((tree or {}).get("frameTree") or {}).get("frame", {}).get("id") or "")
         cdp.on("Fetch.requestPaused", lambda p: _spawn_task(task_bag, _on_paused(p)))
         await cdp.send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": "Request"}]})
     except Exception as exc:
+        if cdp is not None and hasattr(cdp, "detach"):
+            with contextlib.suppress(Exception):
+                await cdp.detach()
         log.debug("CDP Fetch guard unavailable, falling back to route guard: %s", exc)
         return False
     return True
@@ -674,24 +693,28 @@ async def _install_host_guard(
     await ctx.route("**/*", _guard)
 
 
-def check_playwright_available() -> dict[str, Any]:
-    """Check whether Playwright (or Patchright) and a Chromium executable are available."""
-    pkg = ""
-    factory: Any = None
+def _probe_playwright_module() -> tuple[str, Callable[[], Any]] | None:
+    """Return `(package_name, async_playwright)` for the first installed Playwright/Patchright package."""
     for mod_name in ("playwright.async_api", "patchright.async_api"):
         try:
             mod = __import__(mod_name, fromlist=["async_playwright"])
             factory = getattr(mod, "async_playwright", None)
             if factory is not None:
-                pkg = mod_name.split(".", 1)[0]
-                break
+                return mod_name.split(".", 1)[0], factory
         except ImportError:
             continue
-    if factory is None:
+    return None
+
+
+def check_playwright_available() -> dict[str, Any]:
+    """Check whether Playwright (or Patchright) and a Chromium executable are available."""
+    found = _probe_playwright_module()
+    if found is None:
         return {
             "ok": False,
             "error": "playwright not installed (install with: pip install playwright && playwright install chromium)",
         }
+    pkg, _factory = found
     try:
         sync_mod = __import__(f"{pkg}.sync_api", fromlist=["sync_playwright"])
         sync_playwright = sync_mod.sync_playwright
@@ -703,7 +726,7 @@ def check_playwright_available() -> dict[str, Any]:
             return {
                 "ok": False,
                 "package": pkg,
-                "error": f"Chromium executable missing at {exe} (run: playwright install chromium)",
+                "error": f"Chromium executable missing at {exe} (run: {pkg} install chromium)",
             }
     except Exception:
         # Sync check unavailable inside running loop or headless driver; report package present.
@@ -765,7 +788,7 @@ class PlaywrightHost:
             raise
 
     async def close(self) -> None:
-        try:
+        async def _teardown() -> None:
             await _cancel_tasks(self._guard_tasks)
             if self._ctx is not None:
                 ctx, self._ctx = self._ctx, None
@@ -779,6 +802,9 @@ class PlaywrightHost:
                 pw_cm, self._pw_cm = self._pw_cm, None
                 with contextlib.suppress(Exception):
                     await pw_cm.__aexit__(None, None, None)
+
+        try:
+            await _run_shielded_cleanup(_teardown())
         finally:
             self._ctx = None
             self._browser = None
@@ -813,14 +839,9 @@ def _parse_bool_opt(raw: str, *, key: str) -> bool:
 def _resolve_playwright_factory(custom_factory: Callable[[], Any] | None = None) -> Callable[[], Any]:
     if custom_factory is not None:
         return custom_factory
-    for mod_name in ("playwright.async_api", "patchright.async_api"):
-        try:
-            mod = __import__(mod_name, fromlist=["async_playwright"])
-            factory = getattr(mod, "async_playwright", None)
-            if factory is not None:
-                return factory
-        except ImportError:
-            continue
+    found = _probe_playwright_module()
+    if found is not None:
+        return found[1]
     raise RuntimeError(
         "Playwright is required for this host. "
         "Install with: pip install \"statement-fetch[playwright]\""
@@ -828,13 +849,9 @@ def _resolve_playwright_factory(custom_factory: Callable[[], Any] | None = None)
 
 
 def _check_playwright_package() -> dict[str, Any]:
-    for mod_name in ("playwright.async_api", "patchright.async_api"):
-        try:
-            mod = __import__(mod_name, fromlist=["async_playwright"])
-            if getattr(mod, "async_playwright", None) is not None:
-                return {"ok": True, "package": mod_name.split(".", 1)[0]}
-        except ImportError:
-            continue
+    found = _probe_playwright_module()
+    if found is not None:
+        return {"ok": True, "package": found[0]}
     return {
         "ok": False,
         "error": 'playwright not installed (install with: pip install "statement-fetch[playwright]")',
@@ -1162,7 +1179,7 @@ class ChromeProfileHost:
             await self.close()
 
     async def close(self) -> None:
-        try:
+        async def _teardown() -> None:
             await _cancel_tasks(self._guard_tasks)
             if self._ctx is not None:
                 ctx, self._ctx = self._ctx, None
@@ -1172,6 +1189,9 @@ class ChromeProfileHost:
                 pw_cm, self._pw_cm = self._pw_cm, None
                 with contextlib.suppress(Exception):
                     await pw_cm.__aexit__(None, None, None)
+
+        try:
+            await _run_shielded_cleanup(_teardown())
         finally:
             self._ctx = None
             self._pw_cm = None
@@ -1312,7 +1332,11 @@ class CdpChromeHost:
                     with contextlib.suppress(Exception):
                         if await _close_if_disallowed(pop_page):
                             return
-                        await _attach_cdp_host_guard(ctx, pop_page, allowed_hosts, tasks=self._guard_tasks)
+                        pop_guarded = await _attach_cdp_host_guard(ctx, pop_page, allowed_hosts, tasks=self._guard_tasks)
+                        if not pop_guarded:
+                            if not pop_page.is_closed():
+                                await pop_page.close()
+                            return
                         await _close_if_disallowed(pop_page)
 
                 if hasattr(pop_page, "on"):

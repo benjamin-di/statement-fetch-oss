@@ -81,6 +81,43 @@ def _parse_host_opts(args: argparse.Namespace) -> dict[str, str]:
     return cfg
 
 
+def _parse_existing_keys(raw_arg: str, keys_file: Path | None) -> tuple[str, ...]:
+    items: list[str] = []
+    if keys_file is not None:
+        if not keys_file.is_file():
+            raise ValueError(f"--existing-keys-file not found: {keys_file}")
+        try:
+            loaded = json.loads(keys_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Invalid JSON in --existing-keys-file {keys_file}: {exc}") from exc
+        if not isinstance(loaded, list) or not all(isinstance(k, str) for k in loaded):
+            raise ValueError(f"--existing-keys-file {keys_file} must contain a JSON list of strings.")
+        items.extend(k.strip() for k in loaded if k.strip())
+    raw = (raw_arg or "").strip()
+    if raw:
+        if raw.startswith("@"):
+            p = Path(raw[1:])
+            if not p.is_file():
+                raise ValueError(f"--existing-keys file not found: {p}")
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"Invalid JSON in --existing-keys file {p}: {exc}") from exc
+            if not isinstance(loaded, list) or not all(isinstance(k, str) for k in loaded):
+                raise ValueError(f"--existing-keys file {p} must contain a JSON list of strings.")
+            items.extend(k.strip() for k in loaded if k.strip())
+        else:
+            items.extend(part.strip() for part in raw.split(",") if part.strip())
+    seen: set[str] = set()
+    out: list[str] = []
+    for k in items:
+        low = k.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(k)
+    return tuple(out)
+
+
 def _parse_sink_opts(args: argparse.Namespace) -> dict[str, str]:
     cfg: dict[str, str] = {}
     for raw in getattr(args, "sink_opt", ()) or ():
@@ -286,7 +323,11 @@ def _run_fetch(args: argparse.Namespace, *, registry: api.PluginRegistry | None 
         raw_arts_list = [a.strip() for a in (args.artifacts or "").split(",") if a.strip()]
         raw_arts = tuple(raw_arts_list) or spec.default_artifact_ids()
         resolved_arts = spec.resolve_artifacts(raw_arts)
-        raw_accts = tuple(a.strip() for a in (args.accounts or "").split(",") if a.strip() and a.strip() != "all")
+        raw_accts = tuple(a.strip() for a in (args.accounts or "").split(",") if a.strip() and a.strip().lower() != "all")
+        existing_keys = _parse_existing_keys(
+            getattr(args, "existing_keys", "") or "",
+            getattr(args, "existing_keys_file", None),
+        )
         req = api.FetchRequest(
             period_start=start_d,
             period_end=end_d,
@@ -296,6 +337,7 @@ def _run_fetch(args: argparse.Namespace, *, registry: api.PluginRegistry | None 
             options=opts,
             login_timeout_s=float(args.login_timeout),
             skip_existing=bool(args.skip_existing),
+            existing_keys=existing_keys,
         )
         resolved_arts = api.validate_fetch_request(provider, req)
         target = api.resolve_provider_target(provider, req)
@@ -539,7 +581,7 @@ def _run_accounts(args: argparse.Namespace, *, registry: api.PluginRegistry | No
         return _emit_error("accounts", str(exc), json_output=args.json_output, exit_code=api.EXIT_ERROR, extra={"provider": args.provider})
 
     def _on_stage(name: str) -> None:
-        if not args.quiet and not args.json_output:
+        if not args.quiet:
             print(f"[{provider.spec.id}] stage={name}", file=sys.stderr, flush=True)
 
     try:
@@ -567,6 +609,15 @@ def _run_accounts(args: argparse.Namespace, *, registry: api.PluginRegistry | No
             json_output=args.json_output,
             exit_code=api.EXIT_LOGIN_TIMEOUT,
             status="login_timeout",
+            extra={"provider": provider.spec.id},
+        )
+    except api.SessionClosedError as exc:
+        return _emit_error(
+            "accounts",
+            str(exc),
+            json_output=args.json_output,
+            exit_code=api.EXIT_ERROR,
+            status="window_closed",
             extra={"provider": provider.spec.id},
         )
     except api.HostBusyError as exc:
@@ -734,6 +785,17 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
         help="Staging directory for verified files (existing files are never overwritten; pass --skip-existing to reuse valid existing files).",
     )
     ft.add_argument("--skip-existing", action="store_true", help="Reuse valid matching files already in --output-dir.")
+    ft.add_argument(
+        "--existing-keys",
+        default="",
+        help="Comma-separated existing basenames or @FILE JSON list to skip at fetch time.",
+    )
+    ft.add_argument(
+        "--existing-keys-file",
+        type=Path,
+        default=None,
+        help="JSON file containing a list of existing basenames to skip at fetch time.",
+    )
     ft.add_argument("--dry-run", action="store_true", help="Validate options and print execution plan without launching a session host.")
     ft.add_argument("--login-timeout", type=float, default=600.0, help="Seconds to wait for login (default: 600).")
     ft.add_argument("--upload", action="store_true", help="Deliver staged files to the target sink after fetching.")
@@ -762,6 +824,7 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     ac.add_argument("--login-timeout", type=float, default=600.0, help="Seconds to wait for login (default: 600).")
     ac.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON to stdout.")
     ac.add_argument("--quiet", action="store_true", help="Suppress human progress messages.")
+    ac.add_argument("-v", "--verbose", action="store_true", help="Enable DEBUG logging to stderr.")
 
     pr = sub.add_parser("providers", help="List installed providers, targets, and supported artifacts.")
     pr.add_argument("--json", dest="json_output", action="store_true")

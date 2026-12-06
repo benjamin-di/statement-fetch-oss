@@ -56,8 +56,6 @@ class DirectorySink:
 
     def validate_config(self, config: Mapping[str, str] | None = None) -> None:
         dest = self._resolve_dest(config)
-        if dest.is_symlink():
-            raise ValueError(f"DirectorySink destination symlink not allowed: {dest}")
         if dest.exists() and not dest.is_dir():
             raise ValueError(f"DirectorySink destination is not a directory: {dest}")
 
@@ -69,8 +67,6 @@ class DirectorySink:
         dry_run: bool = False,
     ) -> SinkResult:
         dest_dir = self._resolve_dest(config)
-        if dest_dir.is_symlink():
-            raise ValueError(f"DirectorySink destination symlink not allowed: {dest_dir}")
         if dest_dir.exists() and not dest_dir.is_dir():
             raise ValueError(f"DirectorySink destination is not a directory: {dest_dir}")
 
