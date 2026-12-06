@@ -27,16 +27,16 @@ PUBLIC_PYTHON_FILES = [
     ROOT / "src/statement_fetch/demo.py",
     ROOT / "src/statement_fetch/providers/__init__.py",
     ROOT / "src/statement_fetch/providers/example_bank.py",
+    ROOT / "src/statement_fetch/sinks/__init__.py",
     ROOT / "src/statement_fetch/sinks/directory.py",
 ]
 
 PRIVATE_MODULES = frozenset({
     "_agent_device",
-    "_private",
-    "_private_cli",
+    "_browse",
+    "_http",
     "_script_page",
-    "backends",
-    "core",
+    "_window_runner",
     "login_service",
     "maps",
     "page",

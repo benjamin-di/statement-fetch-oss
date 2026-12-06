@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.0.0] - 2026-12-06
+
+### Changed
+- Version parity release aligned with the `2.0.0` CLI entrypoint cutover. **No public API breaking changes** in `statement_fetch.api`, `statement_fetch.cli`, or the public `example-bank` / `dir` / browser host plugins.
+
+### Upgrade
+- Action required: none for public API or public CLI callers.
+- Rollback: compatible with `v1.3.0`.
+
 ## [1.3.0] - 2026-12-06
 
 ### Added
