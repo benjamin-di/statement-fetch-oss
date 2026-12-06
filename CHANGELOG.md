@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.4.0] - 2026-12-06
+
+### Added
+- Export `statement_fetch.__version__` and add `--version` to the root CLI.
+- Include `"version"` in `statement-fetch doctor --json` and `statement-fetch fetch --json` envelopes.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v2.3.x`.
+
 ## [2.3.1] - 2026-12-06
 
 ### Fixed

@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from . import api
+from . import __version__, api
 from ._diagnostics import configure_logging
 from ._playwright import check_playwright_available
 from ._validators import inspect_generic_file
@@ -38,6 +38,7 @@ def _emit_error(
     if json_output:
         payload: dict[str, Any] = {
             "schema_version": _CLI_SCHEMA_VERSION,
+            "version": __version__,
             "command": command,
             "ok": False,
             "status": status,
@@ -180,6 +181,7 @@ def run_doctor(
     if json_output:
         _emit_json({
             "schema_version": _CLI_SCHEMA_VERSION,
+            "version": __version__,
             "command": "doctor",
             "host": resolved_host,
             "ok": ok,
@@ -371,6 +373,7 @@ def _run_fetch(args: argparse.Namespace, *, registry: api.PluginRegistry | None 
     if args.dry_run:
         plan: dict[str, Any] = {
             "schema_version": _CLI_SCHEMA_VERSION,
+            "version": __version__,
             "command": "fetch",
             "provider": spec.id,
             "host": host_plugin.id,
@@ -504,6 +507,7 @@ def _run_fetch(args: argparse.Namespace, *, registry: api.PluginRegistry | None 
     reported_stage = None if stage_cleaned else (str(result.stage_dir) if result.stage_dir else None)
     payload: dict[str, Any] = {
         "schema_version": _CLI_SCHEMA_VERSION,
+        "version": __version__,
         "command": "fetch",
         "provider": spec.id,
         "host": host.name,
@@ -768,6 +772,11 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="statement-fetch",
         description="Zero-LLM async fetcher, structural validator, and pluggable sink runner for statements, invoices, and documents from authenticated portals and apps.",
+    )
+    p.add_argument(
+        "--version",
+        action="version",
+        version=f"statement-fetch {__version__}",
     )
     sub = p.add_subparsers(dest="command", required=True)
 

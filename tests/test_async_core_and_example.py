@@ -1651,3 +1651,100 @@ def test_cli_fetch_deliver_on_empty_stage_uploading_and_json_fields(
     assert cli.run_providers(json_output=True, registry=reg) == 0
     prov_out = json.loads(capsys.readouterr().out)
     assert "empty-prov" in [p["id"] for p in prov_out["providers"]]
+
+
+def test_version_reporting_surfaces(tmp_path: Path, monkeypatch, capsys):
+    import importlib
+    import importlib.metadata
+
+    import statement_fetch
+
+    assert isinstance(statement_fetch.__version__, str)
+    assert statement_fetch.__version__
+    assert "__version__" in statement_fetch.__all__
+
+    # Fallback when distribution metadata is unavailable
+    def _missing_pkg(name: str) -> str:
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(importlib.metadata, "version", _missing_pkg)
+    reloaded = importlib.reload(statement_fetch)
+    try:
+        assert reloaded.__version__ == "0.0.0+dev"
+    finally:
+        monkeypatch.undo()
+        importlib.reload(statement_fetch)
+
+    expected_version = statement_fetch.__version__
+
+    # Root CLI --version flag
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["--version"])
+    assert exc_info.value.code == 0
+    assert capsys.readouterr().out.strip() == f"statement-fetch {expected_version}"
+
+    # doctor --json
+    reg = api.PluginRegistry()
+    reg.register_provider(ExampleBankProvider())
+    reg.register_sink(DirectorySink())
+
+    class _OkHostPlugin:
+        id = "fake-ok"
+        target_kind = "web"
+
+        def validate_config(self, config=None) -> None:
+            return None
+
+        def create(self, config=None) -> _FakeHost:
+            return _FakeHost(_FakePage(tmp_path))
+
+        def check_health(self, config=None) -> dict[str, Any]:
+            return {"ok": True}
+
+    reg.register_host(_OkHostPlugin())
+
+    assert cli.run_doctor(host_id="fake-ok", json_output=True, registry=reg) == 0
+    doctor_out = json.loads(capsys.readouterr().out)
+    assert doctor_out["version"] == expected_version
+
+    # fetch --dry-run --json
+    dry_args = cli.build_subcommand_parser().parse_args([
+        "fetch", "example-bank", "--host", "fake-ok", "--dry-run", "--json",
+    ])
+    assert cli._run_fetch(dry_args, registry=reg) == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["version"] == expected_version
+
+    # fetch --json (actual execution)
+    class _MiniProvider:
+        spec = api.ProviderSpec(
+            id="mini-prov",
+            display_name="Mini Provider",
+            target=api.WebTarget(login_url="https://sample.invalid/login", allowed_hosts=("sample.invalid",)),
+            artifacts=(api.ArtifactSpec(id="csv"),),
+        )
+
+        async def is_logged_in(self, pg: api.Page) -> bool:
+            return True
+
+        async def fetch(self, pg: api.Page, req: api.FetchRequest, stage: api.Stage) -> None:
+            stage.skip("csv", "empty")
+
+        async def logoff(self, pg: api.Page) -> None:
+            return None
+
+    reg.register_provider(_MiniProvider())
+    fetch_args = cli.build_subcommand_parser().parse_args([
+        "fetch", "mini-prov", "--host", "fake-ok", "--month", "2026-11", "--json",
+    ])
+    assert cli._run_fetch(fetch_args, registry=reg) == 0
+    fetch_out = json.loads(capsys.readouterr().out)
+    assert fetch_out["version"] == expected_version
+
+    # fetch --json error path also carries version
+    err_args = cli.build_subcommand_parser().parse_args([
+        "fetch", "no-such-provider", "--json",
+    ])
+    assert cli._run_fetch(err_args, registry=reg) == api.EXIT_USAGE
+    err_out = json.loads(capsys.readouterr().out)
+    assert err_out["version"] == expected_version

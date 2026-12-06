@@ -136,4 +136,4 @@ def test_public_protocols_exit_codes_and_timeout_unit_conventions():
 
     import statement_fetch
 
-    assert set(statement_fetch.__all__) == {"api", *api.__all__}
+    assert set(statement_fetch.__all__) == {"__version__", "api", *api.__all__}

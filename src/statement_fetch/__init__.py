@@ -1,6 +1,9 @@
 """statement-fetch: Zero-LLM async fetcher, validator, and pluggable sink runner for authenticated web portals."""
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
+
 from . import api
 from .api import (
     API_VERSION,
@@ -78,7 +81,13 @@ from .api import (
     verify_manifest_artifacts,
 )
 
+try:
+    __version__ = _pkg_version("statement-fetch")
+except PackageNotFoundError:
+    __version__ = "0.0.0+dev"
+
 __all__ = [
+    "__version__",
     "API_VERSION",
     "EXIT_ERROR",
     "EXIT_LOGIN_TIMEOUT",
