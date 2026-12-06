@@ -205,9 +205,9 @@ def run_inspect(paths: list[Path], *, json_output: bool = False) -> int:
     return rc
 
 
-def run_providers(*, json_output: bool = False) -> int:
+def run_providers(*, json_output: bool = False, registry: api.PluginRegistry | None = None) -> int:
     try:
-        reg = get_plugin_registry()
+        reg = registry if registry is not None else get_plugin_registry()
         all_ids = reg.list_provider_ids()
     except Exception as exc:
         return _emit_error("providers", str(exc), json_output=json_output, exit_code=api.EXIT_ERROR)
@@ -258,9 +258,9 @@ def run_providers(*, json_output: bool = False) -> int:
     return rc
 
 
-def _run_fetch(args: argparse.Namespace) -> int:
+def _run_fetch(args: argparse.Namespace, *, registry: api.PluginRegistry | None = None) -> int:
     try:
-        reg = get_plugin_registry()
+        reg = registry if registry is not None else get_plugin_registry()
         provider = reg.get_provider(args.provider)
     except ValueError as exc:
         return _emit_error(
@@ -413,7 +413,18 @@ def _run_fetch(args: argparse.Namespace) -> int:
     sink_rc = api.EXIT_OK
     is_dry_run_upload = bool(args.dry_run_upload)
     has_valid_artifacts = any(a.valid for a in result.artifacts)
-    if resolved_sink_obj is not None and result.status in ("ok", "partial") and has_valid_artifacts and result.manifest_path is not None:
+    deliver_on_empty = bool(getattr(resolved_sink_obj, "deliver_on_empty", False))
+    should_deliver = (
+        resolved_sink_obj is not None
+        and result.manifest_path is not None
+        and (
+            (deliver_on_empty and result.status in ("ok", "partial", "empty"))
+            or (result.status in ("ok", "partial") and has_valid_artifacts)
+        )
+    )
+    if should_deliver:
+        assert resolved_sink_obj is not None and result.manifest_path is not None
+        _on_stage("uploading")
         try:
             sres = resolved_sink_obj.deliver(
                 result.manifest_path,
@@ -423,7 +434,7 @@ def _run_fetch(args: argparse.Namespace) -> int:
             sink_payload = sres.to_dict()
             if not sres.ok:
                 sink_rc = api.EXIT_ERROR
-            elif auto_stage and not is_dry_run_upload and result.status == "ok" and result.stage_dir and result.stage_dir.exists():
+            elif auto_stage and not is_dry_run_upload and result.status in ("ok", "empty") and result.stage_dir and result.stage_dir.exists():
                 shutil.rmtree(result.stage_dir, ignore_errors=True)
                 stage_cleaned = not result.stage_dir.exists()
         except Exception as exc:
@@ -457,12 +468,15 @@ def _run_fetch(args: argparse.Namespace) -> int:
         "ok": rc == api.EXIT_OK,
         "status": result.status,
         "exit_code": rc,
+        "period_start": start_d.isoformat(),
+        "period_end": end_d.isoformat(),
         "stage_dir": reported_stage,
         "stage_dir_cleaned": stage_cleaned,
         "manifest": None if stage_cleaned else (str(result.manifest_path) if result.manifest_path else None),
         "files": [a.to_manifest_dict() for a in result.artifacts],
         "skipped": list(result.skipped),
         "errors": list(result.errors),
+        "coverage": result.coverage,
         "timings_s": result.timings_s,
         "diagnostics": result.diagnostics,
     }
@@ -494,9 +508,9 @@ def _run_fetch(args: argparse.Namespace) -> int:
     return rc
 
 
-def _run_accounts(args: argparse.Namespace) -> int:
+def _run_accounts(args: argparse.Namespace, *, registry: api.PluginRegistry | None = None) -> int:
     try:
-        reg = get_plugin_registry()
+        reg = registry if registry is not None else get_plugin_registry()
         provider = reg.get_provider(args.provider)
         if not provider.spec.supports_accounts or not isinstance(provider, api.AccountsProvider):
             raise ValueError(f"Provider {provider.spec.id!r} does not support `accounts` discovery.")
@@ -598,7 +612,7 @@ def _run_accounts(args: argparse.Namespace) -> int:
     return api.EXIT_OK
 
 
-def _run_upload(args: argparse.Namespace) -> int:
+def _run_upload(args: argparse.Namespace, *, registry: api.PluginRegistry | None = None) -> int:
     manifest_paths: list[Path] = []
     invalid_paths: list[str] = []
     for p in args.paths:
@@ -647,7 +661,7 @@ def _run_upload(args: argparse.Namespace) -> int:
         return rc
 
     try:
-        reg = get_plugin_registry()
+        reg = registry if registry is not None else get_plugin_registry()
         raw_sink = (args.sink or "auto").strip().lower()
         sink_id = "dir" if raw_sink == "auto" else raw_sink
         sink_obj = reg.get_sink(sink_id)

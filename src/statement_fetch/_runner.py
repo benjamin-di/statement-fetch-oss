@@ -11,7 +11,7 @@ import shutil
 import time
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from urllib.parse import urlsplit
 
 from ._contracts import (
@@ -687,31 +687,8 @@ async def run_async_fetch(
         session_timings["download"] = round(time.monotonic() - t_dl, 3)
 
         _emit_stage("validating")
-        accounted = (
-            {a.artifact_id for a in stage.artifacts}
-            | {s.get("artifact", "") for s in stage.skipped}
-            | set(stage.coverage.keys())
-        )
-        for req_art in requested_artifacts:
-            if req_art not in accounted:
-                stage.error(f"Requested artifact {req_art!r} was neither staged nor skipped by provider.")
-
+        status = stage.finalize(requested_artifacts, req.period_start, req.period_end)
         session_timings["total"] = round(time.monotonic() - t0, 3)
-        has_valid = any(a.valid for a in stage.artifacts)
-        has_unexhausted = any(
-            isinstance(c, dict) and (c.get("exhausted") is False or bool(c.get("truncated_reason")))
-            for c in stage.coverage.values()
-        )
-        if stage.errors and has_valid:
-            status: Literal["ok", "empty", "partial", "error"] = "partial"
-        elif stage.errors:
-            status = "error"
-        elif has_unexhausted:
-            status = "partial"
-        elif not stage.artifacts:
-            status = "empty"
-        else:
-            status = "ok"
 
         completed_ok["value"] = status == "ok"
         diag = recorder.to_dict(include_steps=(status != "ok"), max_bytes=MAX_DIAGNOSTIC_BYTES)
@@ -732,6 +709,7 @@ async def run_async_fetch(
             errors=stage.errors,
             timings_s=dict(session_timings),
             diagnostics=diag,
+            coverage=stage.coverage,
         )
 
     try:
@@ -851,6 +829,7 @@ async def run_async_fetch(
     except Exception as exc:
         recorder.set_error(exc)
         stage.error(str(exc) or exc.__class__.__name__)
+        stage._apply_coverage_poisoning()
         timings["total"] = round(time.monotonic() - t0, 3)
         diag = recorder.to_dict(include_steps=True, max_bytes=MAX_DIAGNOSTIC_BYTES)
         if debug_dir is not None:
@@ -886,4 +865,5 @@ async def run_async_fetch(
             errors=stage.errors,
             timings_s=dict(timings),
             diagnostics=diag,
+            coverage=stage.coverage,
         )

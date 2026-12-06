@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.0] - 2026-12-06
+
+### Added
+- `Stage.finalize()` with monotonic error/unexhausted coverage poisoning, `Stage.error(..., artifact_id=...)`, `FetchResult.coverage`, and persisted `status` in `manifest.json`.
+- `cli.py` `period_start`/`period_end`/`coverage` JSON fields, `[provider] stage=uploading` progress markers, injectable `registry` parameters, and opt-in `deliver_on_empty` sink delivery with empty auto-stage cleanup.
+- Additive `"code": "invalid"` classification on `iter_verified_manifest_artifacts()` invalid-artifact error entries (preserving the 4-tuple return signature).
+
+### Fixed
+- `NativePage.download()` now closes opened popup tabs in a `finally` block on timeout/exception.
+- `DirectorySink` rejects symlinked `dest_dir` and dangling target symlinks in Phase 2a.
+- `Stage.skip()` removed provider-specific allowlist tokens from the core staging module while keeping `exhausted=True/False` explicit.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v1.2.x`.
+
 ## [1.2.2] - 2026-12-06
 
 ### Fixed

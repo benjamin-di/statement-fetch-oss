@@ -352,82 +352,78 @@ class NativePage:
             async with scope_cm:
                 trigger_done = False
                 dl_popups: list[Any] = []
+                dl_source_popups: list[Any] = []
                 can_listen_events = hasattr(self._page, "on") and hasattr(self._page, "remove_listener")
                 try:
-                    if can_listen_events:
-                        loop = asyncio.get_running_loop()
-                        dl_future: asyncio.Future[Any] = loop.create_future()
-                        dl_source_popups: list[Any] = []
-                        seen_popups: set[int] = set()
+                    try:
+                        if can_listen_events:
+                            loop = asyncio.get_running_loop()
+                            dl_future: asyncio.Future[Any] = loop.create_future()
+                            seen_popups: set[int] = set()
 
-                        def _on_download(dl_obj: Any, source_popup: Any = None) -> None:
-                            if not dl_future.done():
-                                if source_popup is not None:
-                                    dl_source_popups.append(source_popup)
-                                dl_future.set_result(dl_obj)
+                            def _on_download(dl_obj: Any, source_popup: Any = None) -> None:
+                                if not dl_future.done():
+                                    if source_popup is not None:
+                                        dl_source_popups.append(source_popup)
+                                    dl_future.set_result(dl_obj)
 
-                        def _on_main_dl(dl_obj: Any) -> None:
-                            _on_download(dl_obj, None)
+                            def _on_main_dl(dl_obj: Any) -> None:
+                                _on_download(dl_obj, None)
 
-                        def _on_popup(pop_page: Any) -> None:
-                            if id(pop_page) in seen_popups or pop_page is self._page:
-                                return
-                            seen_popups.add(id(pop_page))
-                            dl_popups.append(pop_page)
-                            if hasattr(pop_page, "on"):
-                                pop_page.on("download", lambda d, _p=pop_page: _on_download(d, _p))
+                            def _on_popup(pop_page: Any) -> None:
+                                if id(pop_page) in seen_popups or pop_page is self._page:
+                                    return
+                                seen_popups.add(id(pop_page))
+                                dl_popups.append(pop_page)
+                                if hasattr(pop_page, "on"):
+                                    pop_page.on("download", lambda d, _p=pop_page: _on_download(d, _p))
 
-                        ctx_obj = getattr(self._page, "context", None)
-                        listen_ctx = (
-                            ctx_obj is not None
-                            and hasattr(ctx_obj, "on")
-                            and hasattr(ctx_obj, "remove_listener")
-                        )
-                        self._page.on("download", _on_main_dl)
-                        self._page.on("popup", _on_popup)
-                        if listen_ctx and ctx_obj is not None:
-                            ctx_obj.on("page", _on_popup)
-                        try:
-                            await self._run_download_trigger(trigger, timeout_s=timeout_s)
-                            trigger_done = True
-                            dl = await asyncio.wait_for(dl_future, timeout=max(1.0, float(timeout_s)))
-                        finally:
-                            with contextlib.suppress(Exception):
-                                self._page.remove_listener("download", _on_main_dl)
-                            with contextlib.suppress(Exception):
-                                self._page.remove_listener("popup", _on_popup)
+                            ctx_obj = getattr(self._page, "context", None)
+                            listen_ctx = (
+                                ctx_obj is not None
+                                and hasattr(ctx_obj, "on")
+                                and hasattr(ctx_obj, "remove_listener")
+                            )
+                            self._page.on("download", _on_main_dl)
+                            self._page.on("popup", _on_popup)
                             if listen_ctx and ctx_obj is not None:
+                                ctx_obj.on("page", _on_popup)
+                            try:
+                                await self._run_download_trigger(trigger, timeout_s=timeout_s)
+                                trigger_done = True
+                                dl = await asyncio.wait_for(dl_future, timeout=max(1.0, float(timeout_s)))
+                            finally:
                                 with contextlib.suppress(Exception):
-                                    ctx_obj.remove_listener("page", _on_popup)
-                    else:
-                        async with self._page.expect_download(timeout=int(max(1.0, timeout_s) * 1000)) as dl_info:
-                            await self._run_download_trigger(trigger, timeout_s=timeout_s)
-                            trigger_done = True
-                        dl = await asyncio.wait_for(dl_info.value, timeout=timeout_s)
-                except Exception as exc:
-                    if trigger_done and (isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or type(exc).__name__ == "TimeoutError"):
-                        raise DownloadTimeoutError(f"Timed out waiting for download ({suffixes or 'any'}) after {timeout_s}s") from exc
-                    raise
+                                    self._page.remove_listener("download", _on_main_dl)
+                                with contextlib.suppress(Exception):
+                                    self._page.remove_listener("popup", _on_popup)
+                                if listen_ctx and ctx_obj is not None:
+                                    with contextlib.suppress(Exception):
+                                        ctx_obj.remove_listener("page", _on_popup)
+                        else:
+                            async with self._page.expect_download(timeout=int(max(1.0, timeout_s) * 1000)) as dl_info:
+                                await self._run_download_trigger(trigger, timeout_s=timeout_s)
+                                trigger_done = True
+                            dl = await asyncio.wait_for(dl_info.value, timeout=timeout_s)
+                    except Exception as exc:
+                        if trigger_done and (isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or type(exc).__name__ == "TimeoutError"):
+                            raise DownloadTimeoutError(f"Timed out waiting for download ({suffixes or 'any'}) after {timeout_s}s") from exc
+                        raise
 
-                popups_to_close = dl_source_popups if can_listen_events and dl_source_popups else dl_popups
-                raw_suggested = str(getattr(dl, "suggested_filename", "") or f"download-{seq}.bin")
-                try:
-                    suggested = sanitize_filename(raw_suggested)
-                except ValueError:
-                    suggested = f"download-{seq}.bin"
-                if suffixes and not any(suggested.lower().endswith(s.lower()) for s in suffixes):
-                    if hasattr(dl, "delete"):
-                        with contextlib.suppress(Exception):
-                            await dl.delete()
-                    for pop in popups_to_close:
-                        with contextlib.suppress(Exception):
-                            if not pop.is_closed():
-                                await pop.close()
-                    raise DownloadMismatchError(f"Downloaded file {suggested!r} did not match expected suffixes {suffixes!r}")
-                dest = self._download_dir / f"{seq:03d}-{suggested}"
-                try:
+                    raw_suggested = str(getattr(dl, "suggested_filename", "") or f"download-{seq}.bin")
+                    try:
+                        suggested = sanitize_filename(raw_suggested)
+                    except ValueError:
+                        suggested = f"download-{seq}.bin"
+                    if suffixes and not any(suggested.lower().endswith(s.lower()) for s in suffixes):
+                        if hasattr(dl, "delete"):
+                            with contextlib.suppress(Exception):
+                                await dl.delete()
+                        raise DownloadMismatchError(f"Downloaded file {suggested!r} did not match expected suffixes {suffixes!r}")
+                    dest = self._download_dir / f"{seq:03d}-{suggested}"
                     await asyncio.wait_for(dl.save_as(str(dest)), timeout=timeout_s)
                 finally:
+                    popups_to_close = dl_source_popups if (can_listen_events and dl_source_popups) else dl_popups
                     for pop in popups_to_close:
                         with contextlib.suppress(Exception):
                             if not pop.is_closed():

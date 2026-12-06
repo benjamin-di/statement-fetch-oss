@@ -12,7 +12,7 @@ import tempfile
 from collections.abc import Mapping
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Literal
 
 from ._contracts import (
     API_VERSION,
@@ -25,30 +25,11 @@ from ._contracts import (
 
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,180}$")
 _RESERVED_STAGE_NAMES = frozenset({"manifest.json"})
-_EXHAUSTED_SKIP_EXACT = frozenset({
-    "empty",
-    "no-documents",
-    "no-matching-documents",
-    "no-matching-statements",
-    "no-matching-cards",
-    "no-matching-accounts",
-    "no-statement-rows",
-    "no-accounts",
-    "no-movements",
-    "no_credit_cards_found",
-    "no_matching_postbox_documents",
-})
+_EXHAUSTED_SKIP_EXACT = frozenset({"empty"})
 _EXHAUSTED_SKIP_PREFIXES = (
     "empty:",
     "existing:",
     "filtered_out:",
-    "no-movements:",
-    "no-statement-rows:",
-    "no-matching-statements:",
-    "no_accounts_matched:",
-    "month-not-available:",
-    "quarter-not-available:",
-    "year-tab-missing:",
 )
 
 
@@ -163,8 +144,11 @@ class Stage:
         self._artifacts: list[Artifact] = []
         self._skipped: list[dict[str, str]] = []
         self._errors: list[str] = []
+        self._errored_artifacts: set[str] = set()
+        self._has_global_error: bool = False
         self._coverage: dict[str, dict[str, Any]] = {}
         self._unexhausted_skips: dict[str, str] = {}
+        self._status: Literal["ok", "empty", "partial", "error"] | None = None
         self._diagnostics: Any = None
 
     def attach_diagnostics(self, recorder: Any) -> None:
@@ -271,6 +255,7 @@ class Stage:
         )
         self._artifacts.append(art)
         if not val.valid:
+            self._errored_artifacts.add(artifact_id)
             self._errors.append(f"{safe_name}: {val.error or 'validation failed'}")
         return art
 
@@ -423,8 +408,75 @@ class Stage:
         if not is_exhausted:
             self._unexhausted_skips.setdefault(artifact_id, reason)
 
-    def error(self, message: str) -> None:
+    def error(self, message: str, *, artifact_id: str | None = None) -> None:
+        aid = str(artifact_id).strip() if artifact_id is not None else ""
+        if aid:
+            if self.spec is not None and aid not in self.spec.artifact_map():
+                raise ValueError(f"Undeclared artifact_id {aid!r} for provider {self.spec.id!r}")
+            self._errored_artifacts.add(aid)
+        else:
+            self._has_global_error = True
         self._errors.append(message)
+
+    def _apply_coverage_poisoning(self) -> None:
+        """Monotonically clamp errored and unexhausted-skip coverage entries to exhausted=False."""
+        for aid, entry in self._coverage.items():
+            if not isinstance(entry, dict):
+                continue
+            if self._has_global_error or aid in self._errored_artifacts:
+                entry["exhausted"] = False
+                if not entry.get("truncated_reason"):
+                    entry["truncated_reason"] = "provider_error"
+            if aid in self._unexhausted_skips:
+                entry["exhausted"] = False
+                if not entry.get("truncated_reason"):
+                    entry["truncated_reason"] = self._unexhausted_skips[aid]
+
+    def _compute_status(self) -> Literal["ok", "empty", "partial", "error"]:
+        has_valid = any(a.valid for a in self._artifacts)
+        has_unexhausted = any(
+            isinstance(c, dict) and (c.get("exhausted") is False or bool(c.get("truncated_reason")))
+            for c in self._coverage.values()
+        )
+        if self._errors and has_valid:
+            return "partial"
+        if self._errors:
+            return "error"
+        if has_unexhausted:
+            return "partial"
+        if not self._artifacts:
+            return "empty"
+        return "ok"
+
+    def finalize(
+        self,
+        requested_artifacts: tuple[str, ...] | list[str],
+        period_start: date | None,
+        period_end: date | None,
+    ) -> Literal["ok", "empty", "partial", "error"]:
+        """Finalize requested-artifact accounting, monotonic error poisoning, and run outcome status."""
+        accounted = (
+            {a.artifact_id for a in self._artifacts}
+            | {s.get("artifact", "") for s in self._skipped}
+            | set(self._coverage.keys())
+            | self._errored_artifacts
+        )
+        for req_art in requested_artifacts:
+            if req_art not in accounted:
+                self.error(
+                    f"Requested artifact {req_art!r} was neither staged nor skipped by provider.",
+                    artifact_id=req_art,
+                )
+        self.ensure_default_coverage(
+            requested_artifacts,
+            period_start,
+            period_end,
+            has_errors=bool(self._errors),
+        )
+        self._apply_coverage_poisoning()
+        status = self._compute_status()
+        self._status = status
+        return status
 
     def record_coverage(
         self,
@@ -461,7 +513,12 @@ class Stage:
             key = str(art_id).strip()
             if not key or key in self._coverage:
                 continue
-            if not has_errors and key in self._unexhausted_skips:
+            key_errored = (
+                self._has_global_error
+                or key in self._errored_artifacts
+                or (has_errors and not self._errored_artifacts)
+            )
+            if not key_errored and key in self._unexhausted_skips:
                 staged_for_key = any(a.artifact_id == key and a.valid for a in self._artifacts)
                 self.record_coverage(
                     key,
@@ -475,8 +532,8 @@ class Stage:
                 key,
                 covered_from=cov_from,
                 covered_to=cov_to,
-                exhausted=(not has_errors),
-                truncated_reason=("provider_error" if has_errors else ""),
+                exhausted=(not key_errored),
+                truncated_reason=("provider_error" if key_errored else ""),
             )
 
     def write_manifest(
@@ -508,6 +565,9 @@ class Stage:
                     period_end,
                     has_errors=bool(self._errors),
                 )
+        self._apply_coverage_poisoning()
+        status = self._compute_status()
+        self._status = status
         try:
             tool_version = importlib.metadata.version("statement-fetch")
         except importlib.metadata.PackageNotFoundError:
@@ -518,6 +578,7 @@ class Stage:
             "tool_version": tool_version,
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "provider": self.provider_id,
+            "status": status,
             "artifacts": [a.to_manifest_dict() for a in self._artifacts],
             "skipped": list(self._skipped),
             "errors": list(self._errors),

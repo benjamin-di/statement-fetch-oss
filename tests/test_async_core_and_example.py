@@ -1415,3 +1415,239 @@ def test_open_target_protocol_validation_auto_resolution_login_waiter_and_host_b
     setup_json = json.loads(capsys.readouterr().out)
     assert setup_json["ok"] is True
     assert setup_json["host"] == "custom-setup"
+
+
+def test_stage_finalize_monotonic_error_poisoning_idempotency_and_manifest_status(tmp_path: Path) -> None:
+    spec = api.ProviderSpec(
+        id="cov-demo",
+        display_name="Coverage Demo",
+        target=api.WebTarget(login_url="https://cov.example.invalid/login", allowed_hosts=("cov.example.invalid",)),
+        artifacts=(
+            api.ArtifactSpec(id="csv", validator=api.validate_csv),
+            api.ArtifactSpec(id="pdf", validator=api.validate_pdf),
+        ),
+    )
+
+    # 1. Monotonic error poisoning: trailing record_coverage(exhausted=True) cannot clear artifact error
+    st_err = api.Stage("cov-demo", stage_dir=tmp_path / "st-poison", spec=spec)
+    st_err.add_bytes(SAMPLE_CSV, artifact_id="csv", kind="txns", period="2026-11", filename="ok.csv")
+    st_err.error("transient pdf error", artifact_id="pdf")
+    st_err.record_coverage("pdf", covered_from="2026-11-01", covered_to="2026-11-30", exhausted=True)
+    status1 = st_err.finalize(("csv", "pdf"), date(2026, 11, 1), date(2026, 11, 30))
+    status2 = st_err.finalize(("csv", "pdf"), date(2026, 11, 1), date(2026, 11, 30))
+    assert status1 == "partial" and status2 == "partial"
+    assert len(st_err.errors) == 1
+    assert st_err.coverage["csv"]["exhausted"] is True
+    assert st_err.coverage["pdf"]["exhausted"] is False
+    assert st_err.coverage["pdf"]["truncated_reason"] == "provider_error"
+    mp_err = st_err.write_manifest(period_start=date(2026, 11, 1), period_end=date(2026, 11, 30), requested_artifacts=("csv", "pdf"))
+    assert json.loads(mp_err.read_text(encoding="utf-8"))["status"] == "partial"
+
+    # 2. Global stage.error() poisons ALL coverage entries even if provider recorded exhausted=True
+    st_glob = api.Stage("cov-demo", stage_dir=tmp_path / "st-glob", spec=spec)
+    st_glob.add_bytes(SAMPLE_CSV, artifact_id="csv", kind="txns", period="2026-11", filename="ok.csv")
+    st_glob.skip("pdf", "empty")
+    st_glob.record_coverage("csv", covered_from="2026-11-01", covered_to="2026-11-30", exhausted=True)
+    st_glob.record_coverage("pdf", covered_from="2026-11-01", covered_to="2026-11-30", exhausted=True)
+    st_glob.error("session expired mid-run")
+    assert st_glob.finalize(("csv", "pdf"), date(2026, 11, 1), date(2026, 11, 30)) == "partial"
+    assert st_glob.coverage["csv"]["exhausted"] is False
+    assert st_glob.coverage["pdf"]["exhausted"] is False
+
+    # 3. Unaccounted requested artifact records error once across repeated finalize() calls
+    st_unacc = api.Stage("cov-demo", stage_dir=tmp_path / "st-unacc", spec=spec)
+    assert st_unacc.finalize(("csv",), date(2026, 11, 1), date(2026, 11, 30)) == "error"
+    assert st_unacc.finalize(("csv",), date(2026, 11, 1), date(2026, 11, 30)) == "error"
+    assert len(st_unacc.errors) == 1
+    assert st_unacc.coverage["csv"]["exhausted"] is False
+
+    # 4. Unexhausted skip in run_async_fetch -> status="partial", manifest["status"]=="partial", FetchResult.coverage populated
+    class _UnexhaustedSkipProvider:
+        spec = api.ProviderSpec(
+            id="unex-skip",
+            display_name="Unexhausted Skip",
+            target=api.WebTarget(login_url="https://cov.example.invalid/login", allowed_hosts=("cov.example.invalid",)),
+            artifacts=(api.ArtifactSpec(id="csv", validator=api.validate_csv),),
+        )
+
+        async def is_logged_in(self, pg: api.Page) -> bool:
+            return True
+
+        async def fetch(self, pg: api.Page, req: api.FetchRequest, stage: api.Stage) -> None:
+            stage.skip("csv", "download_timeout")
+
+        async def logoff(self, pg: api.Page) -> None:
+            return None
+
+    res_unex = asyncio.run(
+        api.run_async_fetch(
+            _UnexhaustedSkipProvider(),
+            _FakeHost(_FakePage(tmp_path)),
+            api.FetchRequest(period_start=date(2026, 11, 1), period_end=date(2026, 11, 30), artifacts=("csv",)),
+            stage_dir=tmp_path / "st-unex",
+        )
+    )
+    assert res_unex.status == "partial"
+    assert res_unex.coverage["csv"]["exhausted"] is False
+    assert res_unex.coverage["csv"]["truncated_reason"] == "download_timeout"
+    assert res_unex.manifest_path is not None
+    assert json.loads(res_unex.manifest_path.read_text(encoding="utf-8"))["status"] == "partial"
+
+
+def test_iter_verified_manifest_artifacts_code_invalid_and_directory_sink_symlinks(tmp_path: Path) -> None:
+    st_inv = api.Stage("example-bank", stage_dir=tmp_path / "st-inv", spec=ExampleBankProvider().spec)
+    st_inv.add_bytes(b"<html>not csv</html>", artifact_id="csv", kind="txns", period="2026-11", filename="bad.csv")
+    mp_inv = st_inv.write_manifest()
+    _rmp, _mdata, verified, errors = api.iter_verified_manifest_artifacts(mp_inv)
+    assert verified == []
+    assert len(errors) == 1
+    assert errors[0]["name"] == "bad.csv"
+    assert errors[0]["code"] == "invalid"
+
+    # DirectorySink rejects symlink dest_dir in validate_config() and deliver()
+    real_dest = tmp_path / "real-dest"
+    real_dest.mkdir()
+    sym_dest = tmp_path / "sym-dest"
+    sym_dest.symlink_to(real_dest)
+
+    st_ok = api.Stage("example-bank", stage_dir=tmp_path / "st-ok", spec=ExampleBankProvider().spec)
+    st_ok.add_bytes(SAMPLE_CSV, artifact_id="csv", kind="txns", period="2026-11", filename="ok.csv")
+    mp_ok = st_ok.write_manifest()
+
+    sink = DirectorySink()
+    with pytest.raises(ValueError, match="symlink"):
+        sink.validate_config({"dir": str(sym_dest)})
+    with pytest.raises(ValueError, match="symlink"):
+        sink.deliver(mp_ok, config={"dir": str(sym_dest)})
+
+    # Dangling symlink at target in dest_dir is rejected (both Phase 1 and Phase 2a)
+    dangling_dest = tmp_path / "dangling-dest"
+    dangling_dest.mkdir()
+    (dangling_dest / "ok.csv").symlink_to(tmp_path / "does-not-exist.csv")
+    sres = sink.deliver(mp_ok, config={"dir": str(dangling_dest)})
+    assert sres.ok is False and any("symlink" in f["error"].lower() for f in sres.failed)
+
+
+def test_native_page_download_closes_popup_on_timeout(tmp_path: Path) -> None:
+    class _FakePopup:
+        def __init__(self) -> None:
+            self.closed = False
+            self._handlers: dict[str, list[Any]] = {}
+
+        def on(self, event: str, handler: Any) -> None:
+            self._handlers.setdefault(event, []).append(handler)
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class _FakePwPage:
+        url = "https://example.invalid/statements"
+
+        def __init__(self, popup: _FakePopup) -> None:
+            self._popup = popup
+            self._handlers: dict[str, list[Any]] = {}
+            self.context = None
+
+        def is_closed(self) -> bool:
+            return False
+
+        def on(self, event: str, handler: Any) -> None:
+            self._handlers.setdefault(event, []).append(handler)
+
+        def remove_listener(self, event: str, handler: Any) -> None:
+            if event in self._handlers and handler in self._handlers[event]:
+                self._handlers[event].remove(handler)
+
+        async def evaluate(self, expression: str, *args: Any, **kwargs: Any) -> Any:
+            for h in list(self._handlers.get("popup", ())):
+                h(self._popup)
+            return None
+
+    popup = _FakePopup()
+    native = _playwright.NativePage(_FakePwPage(popup), tmp_path / "dl")
+    with pytest.raises(api.DownloadTimeoutError):
+        asyncio.run(native.download(api.Evaluate("() => null"), timeout_s=0.05))
+    assert popup.closed is True
+
+
+def test_cli_fetch_deliver_on_empty_stage_uploading_and_json_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    delivered: list[Path] = []
+
+    class _EmptyAwareSink:
+        id = "empty-aware"
+        deliver_on_empty = True
+
+        def validate_config(self, config=None) -> None:
+            return None
+
+        def deliver(self, manifest_path: Path, *, config=None, dry_run: bool = False) -> api.SinkResult:
+            delivered.append(manifest_path)
+            return api.SinkResult(sink_id=self.id, ok=True, status="uploaded")
+
+    class _EmptyProvider:
+        spec = api.ProviderSpec(
+            id="empty-prov",
+            display_name="Empty Prov",
+            target=api.WebTarget(login_url="https://empty.example.invalid/login", allowed_hosts=("empty.example.invalid",)),
+            artifacts=(api.ArtifactSpec(id="csv", validator=api.validate_csv),),
+        )
+
+        async def is_logged_in(self, pg: api.Page) -> bool:
+            return True
+
+        async def fetch(self, pg: api.Page, req: api.FetchRequest, stage: api.Stage) -> None:
+            stage.skip("csv", "empty")
+
+        async def logoff(self, pg: api.Page) -> None:
+            return None
+
+    class _FakeHostPlugin:
+        id = "fake-web"
+        target_kind = "web"
+
+        def validate_config(self, config=None) -> None:
+            return None
+
+        def create(self, config=None) -> _FakeHost:
+            return _FakeHost(_FakePage(tmp_path))
+
+        def check_health(self, config=None) -> dict[str, Any]:
+            return {"ok": True}
+
+    reg = api.PluginRegistry()
+    reg.register_provider(_EmptyProvider())
+    reg.register_sink(_EmptyAwareSink())
+    reg.register_host(_FakeHostPlugin())
+
+    args = cli.build_subcommand_parser().parse_args([
+        "fetch", "empty-prov",
+        "--host", "fake-web",
+        "--month", "2026-11",
+        "--upload", "--sink", "empty-aware",
+        "--json",
+    ])
+    rc = cli._run_fetch(args, registry=reg)
+    cap = capsys.readouterr()
+    assert rc == 0, (cap.out, cap.err)
+    assert len(delivered) == 1
+    assert "[empty-prov] stage=uploading" in cap.err
+    payload = json.loads(cap.out)
+    assert payload["status"] == "empty"
+    assert payload["period_start"] == "2026-11-01"
+    assert payload["period_end"] == "2026-11-30"
+    assert payload["coverage"]["csv"]["exhausted"] is True
+    assert payload["stage_dir_cleaned"] is True
+    assert payload["stage_dir"] is None
+    assert payload["sink"]["ok"] is True
+
+    # run_providers accepts explicit registry
+    assert cli.run_providers(json_output=True, registry=reg) == 0
+    prov_out = json.loads(capsys.readouterr().out)
+    assert "empty-prov" in [p["id"] for p in prov_out["providers"]]

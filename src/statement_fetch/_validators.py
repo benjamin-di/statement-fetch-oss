@@ -199,7 +199,7 @@ def iter_verified_manifest_artifacts(
         raw_rel = str(entry.get("path") or name)
         label = name or raw_rel or f"artifacts[{idx}]"
         if entry.get("valid") is not True:
-            errors.append({"name": label, "error": str(entry.get("error") or "artifact marked invalid")})
+            errors.append({"name": label, "code": "invalid", "error": str(entry.get("error") or "artifact marked invalid")})
             continue
         expected_sha = str(entry.get("sha256") or "").strip().lower()
         if not expected_sha:

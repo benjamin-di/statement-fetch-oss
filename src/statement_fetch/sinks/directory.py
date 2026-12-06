@@ -34,18 +34,30 @@ class DirectorySink:
     id = "dir"
 
     def __init__(self, dest_dir: Path | None = None) -> None:
-        self.dest_dir = Path(dest_dir).resolve() if dest_dir is not None else None
+        self._raw_dest_dir = Path(dest_dir).expanduser() if dest_dir is not None else None
+        self.dest_dir = self._raw_dest_dir.resolve() if self._raw_dest_dir is not None else None
 
     def _resolve_dest(self, config: Mapping[str, str] | None) -> Path:
         raw = str((config or {}).get("dir") or "").strip()
         if raw:
-            return Path(raw).expanduser().resolve()
+            raw_path = Path(raw).expanduser()
+            if raw_path.is_symlink():
+                raise ValueError(f"DirectorySink destination symlink not allowed: {raw_path}")
+            return raw_path.resolve()
+        if self._raw_dest_dir is not None:
+            if self._raw_dest_dir.is_symlink():
+                raise ValueError(f"DirectorySink destination symlink not allowed: {self._raw_dest_dir}")
+            return self._raw_dest_dir.resolve()
         if self.dest_dir is not None:
+            if self.dest_dir.is_symlink():
+                raise ValueError(f"DirectorySink destination symlink not allowed: {self.dest_dir}")
             return self.dest_dir
         raise ValueError("DirectorySink ('dir') requires --sink-dir or config['dir'].")
 
     def validate_config(self, config: Mapping[str, str] | None = None) -> None:
         dest = self._resolve_dest(config)
+        if dest.is_symlink():
+            raise ValueError(f"DirectorySink destination symlink not allowed: {dest}")
         if dest.exists() and not dest.is_dir():
             raise ValueError(f"DirectorySink destination is not a directory: {dest}")
 
@@ -57,6 +69,8 @@ class DirectorySink:
         dry_run: bool = False,
     ) -> SinkResult:
         dest_dir = self._resolve_dest(config)
+        if dest_dir.is_symlink():
+            raise ValueError(f"DirectorySink destination symlink not allowed: {dest_dir}")
         if dest_dir.exists() and not dest_dir.is_dir():
             raise ValueError(f"DirectorySink destination is not a directory: {dest_dir}")
 
@@ -165,7 +179,7 @@ class DirectorySink:
                     tmp.unlink(missing_ok=True)
                     failed.append({"name": safe_name, "error": "sha256 mismatch"})
                     continue
-                if target.exists():
+                if target.is_symlink() or target.exists():
                     if target.is_symlink() or not target.is_file():
                         tmp.unlink(missing_ok=True)
                         failed.append({"name": safe_name, "error": "destination path exists and is not a regular file"})
