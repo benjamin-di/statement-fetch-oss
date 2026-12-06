@@ -18,6 +18,7 @@ from ._contracts import (
     AccountInfo,
     AccountsProvider,
     AccountsRequest,
+    AccountValidatingProvider,
     Artifact,
     ArtifactSpec,
     Click,
@@ -62,6 +63,7 @@ from ._playwright import (
 )
 from ._registry import PluginRegistry
 from ._runner import (
+    evaluate_large_json,
     parse_provider_options,
     resolve_provider_target,
     run_async_accounts,
@@ -100,6 +102,7 @@ __all__ = [
     "AccountInfo",
     "AccountsProvider",
     "AccountsRequest",
+    "AccountValidatingProvider",
     "Artifact",
     "ArtifactSpec",
     "CdpChromeHost",
@@ -141,6 +144,7 @@ __all__ = [
     "WebProvider",
     "WebTarget",
     "WindowClosedError",
+    "evaluate_large_json",
     "iter_verified_manifest_artifacts",
     "load_manifest",
     "open_private_exclusive",

@@ -130,9 +130,11 @@ class Stage:
         stage_dir: Path | None = None,
         *,
         spec: ProviderSpec | None = None,
+        skip_existing: bool = False,
     ) -> None:
         self.provider_id = provider_id
         self.spec = spec
+        self._skip_existing = bool(skip_existing)
         self.owns_dir = stage_dir is None
         if stage_dir is None:
             raw = Path(tempfile.mkdtemp(prefix=f"sf-{provider_id}-"))
@@ -197,11 +199,29 @@ class Stage:
         if not src_path.is_file():
             raise FileNotFoundError(f"Source artifact not found: {src}")
         safe_name = sanitize_filename(filename or src_path.name)
-        dest = (self.root / safe_name).resolve()
+        raw_dest = self.root / safe_name
+        if raw_dest.is_symlink():
+            raise ValueError(f"Refusing to stage over symlink destination: {safe_name!r}")
+        dest = raw_dest.resolve()
         if dest.parent != self.root:
             raise ValueError(f"Staged path escapes stage root: {safe_name!r}")
         if dest.exists():
-            raise FileExistsError(f"Staged artifact already exists (refusing overwrite): {safe_name!r}")
+            if self._skip_existing:
+                reused = self.reuse_existing(
+                    safe_name,
+                    artifact_id=artifact_id,
+                    kind=kind,
+                    period=period,
+                    currency=currency,
+                    meta=meta,
+                    validator=validator,
+                )
+                if reused is not None:
+                    if move and src_path != dest:
+                        src_path.unlink(missing_ok=True)
+                    return reused
+            else:
+                raise FileExistsError(f"Staged artifact already exists (refusing overwrite): {safe_name!r}")
 
         eff_validator = validator
         content_addressed: bool | None = None

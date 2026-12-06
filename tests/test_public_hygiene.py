@@ -8,6 +8,7 @@ from pathlib import Path
 
 from statement_fetch import api
 from statement_fetch.providers.example_bank import ExampleBankProvider
+from statement_fetch.sinks.accounts_library import AccountsLibrarySink
 from statement_fetch.sinks.directory import DirectorySink
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +29,7 @@ PUBLIC_PYTHON_FILES = [
     ROOT / "src/statement_fetch/providers/__init__.py",
     ROOT / "src/statement_fetch/providers/example_bank.py",
     ROOT / "src/statement_fetch/sinks/__init__.py",
+    ROOT / "src/statement_fetch/sinks/accounts_library.py",
     ROOT / "src/statement_fetch/sinks/directory.py",
 ]
 
@@ -39,7 +41,6 @@ PRIVATE_MODULES = frozenset({
     "_window_runner",
     "login_service",
     "maps",
-    "page",
     "provenance",
     "recorder",
     "validators",
@@ -95,6 +96,7 @@ def test_public_core_has_no_rfc1918_iban_or_private_seam():
 def test_public_plugins_import_exclusively_from_public_api():
     for plugin_path in (
         ROOT / "src/statement_fetch/providers/example_bank.py",
+        ROOT / "src/statement_fetch/sinks/accounts_library.py",
         ROOT / "src/statement_fetch/sinks/directory.py",
     ):
         targets = _imported_statement_fetch_targets(plugin_path)
@@ -105,6 +107,7 @@ def test_public_protocols_exit_codes_and_timeout_unit_conventions():
     assert isinstance(ExampleBankProvider(), api.Provider)
     assert isinstance(ExampleBankProvider(), api.TargetResolvingProvider)
     assert isinstance(DirectorySink(), api.Sink)
+    assert isinstance(AccountsLibrarySink(), api.Sink)
     assert isinstance(api.PlaywrightHostPlugin(), api.HostPlugin)
     assert isinstance(api.ChromeHostPlugin(), api.HostPlugin)
     assert isinstance(api.CdpChromeHostPlugin(), api.HostPlugin)

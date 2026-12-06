@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.1.0] - 2026-12-06
+
+### Changed
+- Hardened `CdpChromeHost` and `NativePage(shared_context=True)` to protect unrelated live Chrome tabs, recursively guard nested popups, and shield full async browser teardown on cancellation.
+
+### Added
+- Public `AccountsLibrarySink` (`accounts-library` sink entry point) with 32-character bearer token validation, neutral `X-AL-Actor` header support, and verified manifest delivery.
+- `AccountValidatingProvider` protocol and `evaluate_large_json()` export in `statement_fetch.api` (UTF-8-safe `chunk_size // 3` slicing).
+- `Stage(skip_existing=True)` fallback in `Stage.add()` so providers reuse valid pre-existing files and replace corrupt ones cleanly.
+
+### Fixed
+- Preserved staged artifacts and partial `manifest.json` on mid-fetch session/window failures.
+- Fixed `_install_host_guard` popup 3xx CDP redirect interception race and rejected in-stage symlink destinations in `Stage.add()`.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v2.0.0`.
+
 ## [2.0.0] - 2026-12-06
 
 ### Changed

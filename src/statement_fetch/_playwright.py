@@ -178,6 +178,7 @@ class NativePage:
         *,
         allowed_hosts: tuple[str, ...] = (),
         auto_focus: bool = False,
+        shared_context: bool = False,
         download_scope: Callable[[], Any] | None = None,
         diagnostics: DiagnosticRecorder | None = None,
     ) -> None:
@@ -188,6 +189,7 @@ class NativePage:
         self._has_isolated_ctx = _supports_isolated_context(page)
         self._dl_seq = 0
         self.auto_focus = bool(auto_focus)
+        self._shared_context = bool(shared_context)
         self._download_scope = download_scope
         self._diagnostics: DiagnosticRecorder | None = diagnostics
         self._sync_url()
@@ -353,6 +355,7 @@ class NativePage:
                 trigger_done = False
                 dl_popups: list[Any] = []
                 dl_source_popups: list[Any] = []
+                popup_dl_listeners: list[tuple[Any, Any]] = []
                 can_listen_events = hasattr(self._page, "on") and hasattr(self._page, "remove_listener")
                 try:
                     try:
@@ -370,15 +373,23 @@ class NativePage:
                             def _on_main_dl(dl_obj: Any) -> None:
                                 _on_download(dl_obj, None)
 
+                            def _on_main_close(*_args: Any) -> None:
+                                if not dl_future.done():
+                                    dl_future.set_exception(WindowClosedError("Browser window was closed"))
+
                             def _on_popup(pop_page: Any) -> None:
                                 if id(pop_page) in seen_popups or pop_page is self._page:
                                     return
                                 seen_popups.add(id(pop_page))
                                 dl_popups.append(pop_page)
                                 if hasattr(pop_page, "on"):
-                                    pop_page.on("download", lambda d, _p=pop_page: _on_download(d, _p))
+                                    def _on_pop_dl(d: Any, _p: Any = pop_page) -> None:
+                                        _on_download(d, _p)
 
-                            ctx_obj = getattr(self._page, "context", None)
+                                    pop_page.on("download", _on_pop_dl)
+                                    popup_dl_listeners.append((pop_page, _on_pop_dl))
+
+                            ctx_obj = None if self._shared_context else getattr(self._page, "context", None)
                             listen_ctx = (
                                 ctx_obj is not None
                                 and hasattr(ctx_obj, "on")
@@ -386,6 +397,7 @@ class NativePage:
                             )
                             self._page.on("download", _on_main_dl)
                             self._page.on("popup", _on_popup)
+                            self._page.on("close", _on_main_close)
                             if listen_ctx and ctx_obj is not None:
                                 ctx_obj.on("page", _on_popup)
                             try:
@@ -397,9 +409,17 @@ class NativePage:
                                     self._page.remove_listener("download", _on_main_dl)
                                 with contextlib.suppress(Exception):
                                     self._page.remove_listener("popup", _on_popup)
+                                with contextlib.suppress(Exception):
+                                    self._page.remove_listener("close", _on_main_close)
                                 if listen_ctx and ctx_obj is not None:
                                     with contextlib.suppress(Exception):
                                         ctx_obj.remove_listener("page", _on_popup)
+                                for pop_pg, pop_cb in popup_dl_listeners:
+                                    if hasattr(pop_pg, "remove_listener"):
+                                        with contextlib.suppress(Exception):
+                                            pop_pg.remove_listener("download", pop_cb)
+                                if dl_future.done() and not dl_future.cancelled():
+                                    dl_future.exception()
                         else:
                             async with self._page.expect_download(timeout=int(max(1.0, timeout_s) * 1000)) as dl_info:
                                 await self._run_download_trigger(trigger, timeout_s=timeout_s)
@@ -469,6 +489,33 @@ def _spawn_task(tasks: set[asyncio.Task[Any]], coro: Any) -> None:
     task = asyncio.create_task(coro)
     tasks.add(task)
     task.add_done_callback(tasks.discard)
+
+
+async def _cancel_tasks(tasks: set[asyncio.Task[Any]]) -> None:
+    pending = list(tasks)
+    tasks.clear()
+    for task in pending:
+        if not task.done():
+            task.cancel()
+    if pending:
+        with contextlib.suppress(Exception):
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def _run_shielded_cleanup(coro: Any) -> None:
+    """Run a best-effort async cleanup step without letting cancellation abort it mid-flight."""
+    task = asyncio.ensure_future(coro)
+    cancelled = False
+    while True:
+        try:
+            await asyncio.shield(task)
+            break
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:
+            break
+    if cancelled:
+        raise asyncio.CancelledError()
 
 
 async def _attach_cdp_host_guard(
@@ -575,9 +622,11 @@ async def _install_host_guard(
             return
         if is_top and (not cdp_supported or req_page is None or req_page not in guarded_pages):
             if cdp_supported and req_page is not None and req_page not in guarded_pages:
-                _spawn_task(task_bag, _ensure_page_cdp(req_page))
-            # Popup's first navigation (or non-CDP fallback) is not covered by CDP Fetch.enable yet;
-            # resolve any 3xx redirect chain hop-by-hop before continuing.
+                await _ensure_page_cdp(req_page)
+                if req_page in guarded_pages:
+                    await route.continue_()
+                    return
+            # Non-CDP fallback (or CDP attach failed): resolve any 3xx redirect chain hop-by-hop.
             if hasattr(route, "fetch"):
                 cur_url = req.url
                 cur_method = str(getattr(req, "method", "GET") or "GET").upper()
@@ -689,22 +738,6 @@ class PlaywrightHost:
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         await self.close()
 
-    def _resolve_factory(self) -> Callable[[], Any]:
-        if self._factory is not None:
-            return self._factory
-        for mod_name in ("playwright.async_api", "patchright.async_api"):
-            try:
-                mod = __import__(mod_name, fromlist=["async_playwright"])
-                factory = getattr(mod, "async_playwright", None)
-                if factory is not None:
-                    return factory
-            except ImportError:
-                continue
-        raise RuntimeError(
-            "PlaywrightHost requires playwright. "
-            "Install with: pip install playwright && playwright install chromium"
-        )
-
     async def open(self, target: WebTarget) -> Page:
         if not isinstance(target, WebTarget):
             raise ValueError(f"PlaywrightHost requires WebTarget, got {target!r}")
@@ -712,7 +745,7 @@ class PlaywrightHost:
             raise RuntimeError("PlaywrightHost is already open; call close() before reopening.")
         url = target.login_url
         allowed_hosts = target.allowed_hosts
-        factory = self._resolve_factory()
+        factory = _resolve_playwright_factory(self._factory)
         self._dl_dir = Path(tempfile.mkdtemp(prefix="sf-pw-dl-"))
         os.chmod(self._dl_dir, 0o700)
         try:
@@ -732,15 +765,8 @@ class PlaywrightHost:
             raise
 
     async def close(self) -> None:
-        pending = list(self._guard_tasks)
-        self._guard_tasks.clear()
-        for task in pending:
-            if not task.done():
-                task.cancel()
         try:
-            if pending:
-                with contextlib.suppress(Exception):
-                    await asyncio.gather(*pending, return_exceptions=True)
+            await _cancel_tasks(self._guard_tasks)
             if self._ctx is not None:
                 ctx, self._ctx = self._ctx, None
                 with contextlib.suppress(Exception):
@@ -1047,6 +1073,47 @@ class ChromeProfileHost:
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         await self.close()
 
+    def _prepare_profile_dir(self) -> Path:
+        active_profile = self._profile_dir or default_chrome_profile_dir()
+        if active_profile.is_symlink():
+            raise ValueError(f"Refused symlink Chrome profile directory: {active_profile}")
+        if active_profile.exists() and not active_profile.is_dir():
+            raise ValueError(f"Chrome profile path exists and is not a directory: {active_profile}")
+        active_profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(active_profile, 0o700)
+        return active_profile
+
+    async def _launch_persistent(self, active_profile: Path, *, busy_hint: str) -> Any:
+        factory = _resolve_playwright_factory(self._factory)
+        self._pw_cm = factory()
+        pw = await self._pw_cm.__aenter__()
+        launch_kwargs: dict[str, Any] = {
+            "headless": self._headless,
+            "accept_downloads": True,
+            "no_viewport": True,
+            "args": [
+                "--disable-blink-features=AutomationControlled",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ],
+            "ignore_default_args": ["--disable-extensions", "--enable-automation"],
+        }
+        if self._executable_path:
+            launch_kwargs["executable_path"] = self._executable_path
+        elif self._channel:
+            launch_kwargs["channel"] = self._channel
+        try:
+            self._ctx = await pw.chromium.launch_persistent_context(str(active_profile), **launch_kwargs)
+        except Exception as exc:
+            msg = str(exc)
+            if any(tok in msg for tok in ("ProcessSingleton", "SingletonLock", "profile directory is already in use")):
+                raise HostBusyError(
+                    f"Chrome profile {active_profile} is already open in another browser window. {busy_hint}"
+                ) from exc
+            raise
+        return self._ctx.pages[0] if self._ctx.pages else await self._ctx.new_page()
+
     async def open(self, target: WebTarget) -> Page:
         if not isinstance(target, WebTarget):
             raise ValueError(f"ChromeProfileHost requires WebTarget, got {target!r}")
@@ -1054,7 +1121,6 @@ class ChromeProfileHost:
             raise RuntimeError("ChromeProfileHost is already open; call close() before reopening.")
         url = target.login_url
         allowed_hosts = target.allowed_hosts
-        factory = _resolve_playwright_factory(self._factory)
         self._dl_dir = Path(tempfile.mkdtemp(prefix="sf-pw-dl-"))
         os.chmod(self._dl_dir, 0o700)
         if self._ephemeral:
@@ -1062,43 +1128,12 @@ class ChromeProfileHost:
             os.chmod(self._temp_profile_dir, 0o700)
             active_profile = self._temp_profile_dir
         else:
-            active_profile = self._profile_dir or default_chrome_profile_dir()
-            if active_profile.is_symlink():
-                raise ValueError(f"Refused symlink Chrome profile directory: {active_profile}")
-            if active_profile.exists() and not active_profile.is_dir():
-                raise ValueError(f"Chrome profile path exists and is not a directory: {active_profile}")
-            active_profile.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with contextlib.suppress(OSError):
-                os.chmod(active_profile, 0o700)
+            active_profile = self._prepare_profile_dir()
         try:
-            self._pw_cm = factory()
-            pw = await self._pw_cm.__aenter__()
-            launch_kwargs: dict[str, Any] = {
-                "headless": self._headless,
-                "accept_downloads": True,
-                "no_viewport": True,
-                "args": [
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                ],
-                "ignore_default_args": ["--disable-extensions", "--enable-automation"],
-            }
-            if self._executable_path:
-                launch_kwargs["executable_path"] = self._executable_path
-            elif self._channel:
-                launch_kwargs["channel"] = self._channel
-            try:
-                self._ctx = await pw.chromium.launch_persistent_context(str(active_profile), **launch_kwargs)
-            except Exception as exc:
-                msg = str(exc)
-                if any(tok in msg for tok in ("ProcessSingleton", "SingletonLock", "profile directory is already in use")):
-                    raise HostBusyError(
-                        f"Chrome profile {active_profile} is already open in another browser window. "
-                        "Close that window or pass --host-opt ephemeral=true."
-                    ) from exc
-                raise
-            page = self._ctx.pages[0] if self._ctx.pages else await self._ctx.new_page()
+            page = await self._launch_persistent(
+                active_profile,
+                busy_hint="Close that window or pass --host-opt ephemeral=true.",
+            )
             await _install_host_guard(self._ctx, page, allowed_hosts, tasks=self._guard_tasks)
             await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
             return NativePage(page, self._dl_dir, allowed_hosts=allowed_hosts)
@@ -1112,43 +1147,10 @@ class ChromeProfileHost:
             raise ValueError("Cannot run profile setup with ephemeral=true.")
         if self._ctx is not None or self._pw_cm is not None:
             raise RuntimeError("ChromeProfileHost is already open; call close() before reopening.")
-        active_profile = self._profile_dir or default_chrome_profile_dir()
-        if active_profile.is_symlink():
-            raise ValueError(f"Refused symlink Chrome profile directory: {active_profile}")
-        if active_profile.exists() and not active_profile.is_dir():
-            raise ValueError(f"Chrome profile path exists and is not a directory: {active_profile}")
-        active_profile.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):
-            os.chmod(active_profile, 0o700)
-        factory = _resolve_playwright_factory(self._factory)
+        active_profile = self._prepare_profile_dir()
         try:
-            self._pw_cm = factory()
-            pw = await self._pw_cm.__aenter__()
-            launch_kwargs: dict[str, Any] = {
-                "headless": self._headless,
-                "accept_downloads": True,
-                "no_viewport": True,
-                "args": [
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                ],
-                "ignore_default_args": ["--disable-extensions", "--enable-automation"],
-            }
-            if self._executable_path:
-                launch_kwargs["executable_path"] = self._executable_path
-            elif self._channel:
-                launch_kwargs["channel"] = self._channel
-            try:
-                self._ctx = await pw.chromium.launch_persistent_context(str(active_profile), **launch_kwargs)
-            except Exception as exc:
-                msg = str(exc)
-                if any(tok in msg for tok in ("ProcessSingleton", "SingletonLock", "profile directory is already in use")):
-                    raise HostBusyError(
-                        f"Chrome profile {active_profile} is already open in another browser window. Close it first."
-                    ) from exc
-                raise
-            page = self._ctx.pages[0] if self._ctx.pages else await self._ctx.new_page()
+            page = await self._launch_persistent(active_profile, busy_hint="Close it first.")
+            assert self._ctx is not None
             closed = asyncio.Event()
             self._ctx.on("close", lambda *_a: closed.set())
             if url:
@@ -1160,15 +1162,8 @@ class ChromeProfileHost:
             await self.close()
 
     async def close(self) -> None:
-        pending = list(self._guard_tasks)
-        self._guard_tasks.clear()
-        for task in pending:
-            if not task.done():
-                task.cancel()
         try:
-            if pending:
-                with contextlib.suppress(Exception):
-                    await asyncio.gather(*pending, return_exceptions=True)
+            await _cancel_tasks(self._guard_tasks)
             if self._ctx is not None:
                 ctx, self._ctx = self._ctx, None
                 with contextlib.suppress(Exception):
@@ -1253,7 +1248,7 @@ class CdpChromeHost:
         try:
             yield
         finally:
-            await self._set_download_behavior("default")
+            await _run_shielded_cleanup(self._set_download_behavior("default"))
 
     async def open(self, target: WebTarget) -> Page:
         if not isinstance(target, WebTarget):
@@ -1296,7 +1291,12 @@ class CdpChromeHost:
             if not guarded:
                 raise RuntimeError("Failed to attach CDP Fetch host guard to attached Chrome tab.")
 
+            seen_popups: set[int] = {id(page)}
+
             def _on_popup(pop_page: Any) -> None:
+                if id(pop_page) in seen_popups:
+                    return
+                seen_popups.add(id(pop_page))
                 self._owned_pages.append(pop_page)
 
                 async def _close_if_disallowed(target_page: Any) -> bool:
@@ -1321,6 +1321,7 @@ class CdpChromeHost:
                             _spawn_task(self._guard_tasks, _close_if_disallowed(pop_page))
 
                     pop_page.on("framenavigated", _on_nav)
+                    pop_page.on("popup", _on_popup)
                 _spawn_task(self._guard_tasks, _guard_popup())
 
             if hasattr(page, "on"):
@@ -1331,6 +1332,7 @@ class CdpChromeHost:
                 self._dl_dir,
                 allowed_hosts=allowed_hosts,
                 auto_focus=True,
+                shared_context=True,
                 download_scope=self._scoped_download_behavior if self._browser_cdp is not None else None,
             )
         except BaseException:
@@ -1338,16 +1340,10 @@ class CdpChromeHost:
             raise
 
     async def close(self) -> None:
-        pending = list(self._guard_tasks)
-        self._guard_tasks.clear()
-        for task in pending:
-            if not task.done():
-                task.cancel()
-        try:
-            if pending:
-                with contextlib.suppress(Exception):
-                    await asyncio.gather(*pending, return_exceptions=True)
-            await self._set_download_behavior("default")
+        async def _teardown() -> None:
+            await _cancel_tasks(self._guard_tasks)
+            with contextlib.suppress(Exception):
+                await self._set_download_behavior("default")
             if self._browser_cdp is not None:
                 bcdp, self._browser_cdp = self._browser_cdp, None
                 with contextlib.suppress(Exception):
@@ -1365,6 +1361,9 @@ class CdpChromeHost:
                 pw_cm, self._pw_cm = self._pw_cm, None
                 with contextlib.suppress(Exception):
                     await pw_cm.__aexit__(None, None, None)
+
+        try:
+            await _run_shielded_cleanup(_teardown())
         finally:
             self._owned_pages = []
             self._browser_cdp = None

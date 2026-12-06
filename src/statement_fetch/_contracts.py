@@ -641,6 +641,13 @@ class TargetResolvingProvider(Provider[TSession], Protocol):
     def resolve_target(self, req: FetchRequest | AccountsRequest) -> Target: ...
 
 
+@runtime_checkable
+class AccountValidatingProvider(Provider[TSession], Protocol):
+    """Optional provider protocol for strict account-filter validation before session launch."""
+
+    def validate_accounts(self, accounts: tuple[str, ...]) -> None: ...
+
+
 WebProvider = Provider[Page]
 
 

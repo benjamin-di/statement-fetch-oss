@@ -18,6 +18,7 @@ from ._contracts import (
     AccountInfo,
     AccountsProvider,
     AccountsRequest,
+    AccountValidatingProvider,
     FetchRequest,
     FetchResult,
     Host,
@@ -60,9 +61,16 @@ def allowed_document(url: str, *, hosts: tuple[str, ...]) -> bool:
 def parse_provider_options(
     raw_options: Mapping[str, Any] | Iterable[str] | None,
     spec: ProviderSpec,
+    *,
+    strict: bool = False,
+    include_defaults: bool = True,
 ) -> dict[str, Any]:
-    """Parse, default-fill, and strictly validate provider options from CLI `KEY=VALUE` pairs or a mapping."""
-    opts: dict[str, Any] = {o.name: o.default for o in spec.options}
+    """Parse, default-fill, and strictly validate provider options from CLI `KEY=VALUE` pairs or a mapping.
+
+    When `strict=True`, rejects implicit type coercions (e.g. stringified ints or bool-to-str choices).
+    When `include_defaults=False`, returns only explicitly supplied option keys.
+    """
+    opts: dict[str, Any] = {o.name: o.default for o in spec.options} if include_defaults else {}
     by_name = {o.name: o for o in spec.options}
     if not raw_options:
         return opts
@@ -82,6 +90,8 @@ def parse_provider_options(
 
     for key, val in pairs:
         if key not in by_name:
+            if strict:
+                raise ValueError(f"unknown option {key!r} for provider {spec.id!r}")
             raise ValueError(f"Unknown option {key!r} for provider {spec.id!r}.")
         ospec = by_name[key]
         if val is None:
@@ -104,7 +114,7 @@ def parse_provider_options(
                 raise ValueError(f"Invalid int value {val!r} for option {key!r}.")
             if isinstance(val, int):
                 opts[key] = val
-            elif isinstance(val, str):
+            elif not strict and isinstance(val, str):
                 try:
                     opts[key] = int(val.strip())
                 except ValueError as exc:
@@ -112,11 +122,13 @@ def parse_provider_options(
             else:
                 raise ValueError(f"Invalid int value {val!r} for option {key!r}.")
         else:
-            if isinstance(val, bool) and ospec.choices and ("true" if val else "false") in ospec.choices:
+            if not strict and isinstance(val, bool) and ospec.choices and ("true" if val else "false") in ospec.choices:
                 val = "true" if val else "false"
             if not isinstance(val, str):
                 raise ValueError(f"Invalid str value {val!r} for option {key!r}.")
             if ospec.choices and val not in ospec.choices:
+                if strict:
+                    raise ValueError(f"invalid value {val!r} for option {key!r}; choices: {', '.join(ospec.choices)}")
                 raise ValueError(
                     f"Invalid option {key!r}={val!r} for provider {spec.id!r}; "
                     f"allowed: {', '.join(ospec.choices)}"
@@ -359,11 +371,15 @@ async def evaluate_large_json(
     )
     res = await page.evaluate(wrapped, arg, timeout_s=timeout_s)
     if isinstance(res, dict) and res.get("__sfChunkedJson") and res.get("key"):
+        # Each UTF-16 code unit encodes to at most 3 UTF-8 bytes (or 4 for surrogate pairs,
+        # which consume 2 UTF-16 units -> <=2 UTF-8 bytes per unit), so chunk_size // 3
+        # guarantees every sliced UTF-8 payload stays within `chunk_size` bytes.
+        utf16_slice_len = max(1, int(chunk_size) // 3)
         raw_json = await _read_chunked_page_buffer(
             page,
             str(res["key"]),
             int(res.get("totalLen") or 0),
-            chunk_size=chunk_size,
+            chunk_size=utf16_slice_len,
             max_chars=max_bytes,
             timeout_s=timeout_s,
             label="evaluate_large_json",
@@ -393,6 +409,8 @@ def validate_fetch_request(provider: Provider[Any], req: FetchRequest) -> tuple[
     resolved = spec.resolve_artifacts(req.artifacts)
     if req.accounts and not spec.supports_accounts:
         raise ValueError(f"Provider {spec.id!r} does not support --accounts filtering.")
+    if req.accounts and isinstance(provider, AccountValidatingProvider):
+        provider.validate_accounts(req.accounts)
     parse_provider_options(req.options, spec)
     return resolved
 
@@ -645,7 +663,7 @@ async def run_async_fetch(
     target = resolve_provider_target(provider, effective_req)
     _validate_host_target_compatibility(provider, host, target)
     try:
-        stage = Stage(provider.spec.id, stage_dir=stage_dir, spec=provider.spec)
+        stage = Stage(provider.spec.id, stage_dir=stage_dir, spec=provider.spec, skip_existing=req.skip_existing)
         stage.attach_diagnostics(recorder)
     except Exception as exc:
         recorder.set_error(exc)
@@ -712,6 +730,55 @@ async def run_async_fetch(
             coverage=stage.coverage,
         )
 
+    def _finalize_failed_fetch(
+        exc: Exception,
+        *,
+        status: Any,
+        default_msg: str,
+        record_stage_error: bool = False,
+    ) -> FetchResult:
+        recorder.set_error(exc)
+        err_msg = str(exc) or default_msg
+        if record_stage_error or stage.artifacts:
+            stage.error(err_msg)
+            stage._apply_coverage_poisoning()
+        timings["total"] = round(time.monotonic() - t0, 3)
+        diag = recorder.to_dict(include_steps=True, max_bytes=MAX_DIAGNOSTIC_BYTES)
+        if debug_dir is not None:
+            with contextlib.suppress(Exception):
+                write_debug_bundle(
+                    debug_dir,
+                    diagnostics=diag,
+                    dom_snapshot=captured_debug["dom"],
+                    ui_snapshot=captured_debug["ui"],
+                )
+        manifest_path: Path | None = None
+        kept_dir: Path | None = stage.root
+        if stage.artifacts:
+            with contextlib.suppress(Exception):
+                manifest_path = stage.write_manifest(
+                    timings_s=timings,
+                    period_start=req.period_start,
+                    period_end=req.period_end,
+                    requested_artifacts=requested_artifacts,
+                    diagnostics=diag,
+                )
+        elif stage.owns_dir:
+            shutil.rmtree(stage.root, ignore_errors=True)
+            kept_dir = None
+        return FetchResult(
+            provider=provider.spec.id,
+            status=status,
+            stage_dir=kept_dir,
+            manifest_path=manifest_path,
+            artifacts=stage.artifacts,
+            skipped=stage.skipped,
+            errors=stage.errors if stage.errors else (err_msg,),
+            timings_s=dict(timings),
+            diagnostics=diag,
+            coverage=stage.coverage,
+        )
+
     try:
         res = await run_authenticated_session(
             provider,
@@ -736,79 +803,22 @@ async def run_async_fetch(
                 )
         return res
     except LoginTimeoutError as exc:
-        recorder.set_error(exc)
-        timings["total"] = round(time.monotonic() - t0, 3)
-        diag = recorder.to_dict(include_steps=True, max_bytes=MAX_DIAGNOSTIC_BYTES)
-        if debug_dir is not None:
-            with contextlib.suppress(Exception):
-                write_debug_bundle(
-                    debug_dir,
-                    diagnostics=diag,
-                    dom_snapshot=captured_debug["dom"],
-                    ui_snapshot=captured_debug["ui"],
-                )
-        kept_dir: Path | None = stage.root
-        if stage.owns_dir and not stage.artifacts:
-            shutil.rmtree(stage.root, ignore_errors=True)
-            kept_dir = None
-        return FetchResult(
-            provider=provider.spec.id,
+        return _finalize_failed_fetch(
+            exc,
             status="login_timeout",
-            stage_dir=kept_dir,
-            manifest_path=None,
-            errors=(str(exc) or f"Login timed out after {int(effective_req.login_timeout_s)}s",),
-            timings_s=dict(timings),
-            diagnostics=diag,
+            default_msg=f"Login timed out after {int(effective_req.login_timeout_s)}s",
         )
     except SessionClosedError as exc:
-        recorder.set_error(exc)
-        timings["total"] = round(time.monotonic() - t0, 3)
-        diag = recorder.to_dict(include_steps=True, max_bytes=MAX_DIAGNOSTIC_BYTES)
-        if debug_dir is not None:
-            with contextlib.suppress(Exception):
-                write_debug_bundle(
-                    debug_dir,
-                    diagnostics=diag,
-                    dom_snapshot=captured_debug["dom"],
-                    ui_snapshot=captured_debug["ui"],
-                )
-        kept_dir = stage.root
-        if stage.owns_dir and not stage.artifacts:
-            shutil.rmtree(stage.root, ignore_errors=True)
-            kept_dir = None
-        return FetchResult(
-            provider=provider.spec.id,
+        return _finalize_failed_fetch(
+            exc,
             status="window_closed",
-            stage_dir=kept_dir,
-            manifest_path=None,
-            errors=(str(exc) or "Session was closed before fetch completed.",),
-            timings_s=dict(timings),
-            diagnostics=diag,
+            default_msg="Session was closed before fetch completed.",
         )
     except HostBusyError as exc:
-        recorder.set_error(exc)
-        timings["total"] = round(time.monotonic() - t0, 3)
-        diag = recorder.to_dict(include_steps=True, max_bytes=MAX_DIAGNOSTIC_BYTES)
-        if debug_dir is not None:
-            with contextlib.suppress(Exception):
-                write_debug_bundle(
-                    debug_dir,
-                    diagnostics=diag,
-                    dom_snapshot=captured_debug["dom"],
-                    ui_snapshot=captured_debug["ui"],
-                )
-        kept_dir = stage.root
-        if stage.owns_dir and not stage.artifacts:
-            shutil.rmtree(stage.root, ignore_errors=True)
-            kept_dir = None
-        return FetchResult(
-            provider=provider.spec.id,
+        return _finalize_failed_fetch(
+            exc,
             status="host_busy",
-            stage_dir=kept_dir,
-            manifest_path=None,
-            errors=(str(exc) or "Target host is busy.",),
-            timings_s=dict(timings),
-            diagnostics=diag,
+            default_msg="Target host is busy.",
         )
     except asyncio.CancelledError:
         timings["total"] = round(time.monotonic() - t0, 3)
@@ -827,43 +837,10 @@ async def run_async_fetch(
             shutil.rmtree(stage.root, ignore_errors=True)
         raise
     except Exception as exc:
-        recorder.set_error(exc)
-        stage.error(str(exc) or exc.__class__.__name__)
-        stage._apply_coverage_poisoning()
-        timings["total"] = round(time.monotonic() - t0, 3)
-        diag = recorder.to_dict(include_steps=True, max_bytes=MAX_DIAGNOSTIC_BYTES)
-        if debug_dir is not None:
-            with contextlib.suppress(Exception):
-                write_debug_bundle(
-                    debug_dir,
-                    diagnostics=diag,
-                    dom_snapshot=captured_debug["dom"],
-                    ui_snapshot=captured_debug["ui"],
-                )
-        manifest_path = None
-        kept_dir = stage.root
-        if stage.artifacts:
-            with contextlib.suppress(Exception):
-                manifest_path = stage.write_manifest(
-                    timings_s=timings,
-                    period_start=req.period_start,
-                    period_end=req.period_end,
-                    requested_artifacts=requested_artifacts,
-                    diagnostics=diag,
-                )
-        elif stage.owns_dir:
-            shutil.rmtree(stage.root, ignore_errors=True)
-            kept_dir = None
         has_valid = any(a.valid for a in stage.artifacts)
-        return FetchResult(
-            provider=provider.spec.id,
+        return _finalize_failed_fetch(
+            exc,
             status="partial" if has_valid else "error",
-            stage_dir=kept_dir,
-            manifest_path=manifest_path,
-            artifacts=stage.artifacts,
-            skipped=stage.skipped,
-            errors=stage.errors,
-            timings_s=dict(timings),
-            diagnostics=diag,
-            coverage=stage.coverage,
+            default_msg=exc.__class__.__name__,
+            record_stage_error=True,
         )
