@@ -77,6 +77,14 @@ class DownloadTimeoutError(RuntimeError):
     """Raised when a triggered browser download does not arrive before timeout."""
 
 
+class DownloadRefusedError(DownloadTimeoutError):
+    """Raised when the app reported it will not deliver the file (for example it emailed it instead)."""
+
+    def __init__(self, reason: str, message: str | None = None) -> None:
+        self.reason = str(reason)
+        super().__init__(message if message is not None else f"Download refused ({self.reason})")
+
+
 class DownloadMismatchError(RuntimeError):
     """Raised when a downloaded file does not match the expected suffix or constraints."""
 
@@ -91,6 +99,10 @@ class WindowClosedError(SessionClosedError):
 
 class LoginTimeoutError(TimeoutError):
     """Raised when human login does not complete within `login_timeout_s`."""
+
+
+class LoginRequiredError(RuntimeError):
+    """Raised when `--fail-if-logged-out` is set and the session is not already logged in."""
 
 
 class DuplicatePluginError(RuntimeError):
@@ -266,6 +278,15 @@ class Page(Protocol):
     ) -> tuple[bytes, str]: ...
 
 
+DEFAULT_LOGIN_TIMEOUT_S: float = 600.0
+
+ConfirmationOutcome = Literal["cleared", "timed_out", "unsupported", "not_requested"]
+
+
+class ConfirmationInputBlockedError(RuntimeError):
+    """Raised when a session input or navigation method is called while a confirmation hand-back is active."""
+
+
 @runtime_checkable
 class LoginWaiter(Protocol):
     """Optional session protocol for host-driven login handoff or custom polling."""
@@ -280,6 +301,23 @@ class LoginWaiter(Protocol):
         on_waiting: Callable[[], None],
         is_post_login_url: Callable[[str], bool] | None = None,
     ) -> bool: ...
+
+
+@runtime_checkable
+class ConfirmationWaiter(Protocol):
+    """Optional session protocol for mid-run human confirmation hand-back."""
+
+    async def wait_for_confirmation(
+        self,
+        check_cleared: Callable[[], Awaitable[bool]],
+        *,
+        artifact_id: str,
+        reason: str,
+        display_name: str,
+        timeout_s: float,
+        poll_interval: float,
+        on_waiting: Callable[[], None],
+    ) -> ConfirmationOutcome | bool: ...
 
 
 TTarget = TypeVar("TTarget", contravariant=True)
@@ -329,6 +367,14 @@ class ValidationResult:
 ValidatorFn = Callable[[Path], ValidationResult]
 
 
+VALID_ARTIFACT_PERIOD_MODES = frozenset({"listing", "range", "single_period"})
+VALID_ARTIFACT_CADENCES = frozenset({"daily", "monthly", "quarterly", "annual", "on_demand"})
+VALID_ARTIFACT_CATEGORIES = frozenset({"statement", "data_export", "tax", "holdings", "advice", "other"})
+VALID_ARTIFACT_GATES = frozenset({"", "confirmation", "paid"})
+VALID_ARTIFACT_SCOPES = frozenset({"", "account", "multi", "one"})
+_ARTIFACT_FORMAT_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,15}$")
+
+
 @dataclass(frozen=True)
 class ArtifactSpec:
     id: str
@@ -342,6 +388,37 @@ class ArtifactSpec:
     max_span_days: int | None = None
     content_addressed: bool = True
     archive: bool = False
+    category: Literal["statement", "data_export", "tax", "holdings", "advice", "other"] = "other"
+    format: str = ""
+    gate: Literal["", "confirmation", "paid"] = ""
+    title: str = ""
+
+    def __post_init__(self) -> None:
+        if self.period_mode not in VALID_ARTIFACT_PERIOD_MODES:
+            raise ValueError(
+                f"Invalid artifact period_mode {self.period_mode!r} for {self.id!r}; "
+                f"expected one of {sorted(VALID_ARTIFACT_PERIOD_MODES)}"
+            )
+        if self.cadence not in VALID_ARTIFACT_CADENCES:
+            raise ValueError(
+                f"Invalid artifact cadence {self.cadence!r} for {self.id!r}; "
+                f"expected one of {sorted(VALID_ARTIFACT_CADENCES)}"
+            )
+        if self.category not in VALID_ARTIFACT_CATEGORIES:
+            raise ValueError(
+                f"Invalid artifact category {self.category!r} for {self.id!r}; "
+                f"expected one of {sorted(VALID_ARTIFACT_CATEGORIES)}"
+            )
+        if self.format != "" and (not isinstance(self.format, str) or not _ARTIFACT_FORMAT_RE.fullmatch(self.format)):
+            raise ValueError(
+                f"Invalid artifact format {self.format!r} for {self.id!r}; "
+                "expected '' or lowercase token matching ^[a-z0-9][a-z0-9_]{0,15}$"
+            )
+        if self.gate not in VALID_ARTIFACT_GATES:
+            raise ValueError(
+                f"Invalid artifact gate {self.gate!r} for {self.id!r}; "
+                f"expected one of {sorted(VALID_ARTIFACT_GATES)}"
+            )
 
 
 @dataclass(frozen=True)
@@ -430,6 +507,10 @@ class ProviderSpec:
         return self.target.kind
 
     @property
+    def runner(self) -> str:
+        return "browser" if self.target.kind == "web" else self.target.kind
+
+    @property
     def login_url(self) -> str:
         return self.target.login_url if isinstance(self.target, WebTarget) else ""
 
@@ -449,6 +530,7 @@ class ProviderSpec:
             "id": self.id,
             "display_name": self.display_name,
             "target_kind": self.target.kind,
+            "runner": self.runner,
             "display_label": self.target.display_label,
             "target": self.target.to_dict(),
             "artifacts": [
@@ -456,9 +538,13 @@ class ProviderSpec:
                     "id": a.id,
                     "default": bool(a.default),
                     "description": a.description,
+                    "title": a.title,
                     "aliases": list(a.aliases),
                     "period_mode": a.period_mode,
                     "cadence": a.cadence,
+                    "category": a.category,
+                    "format": a.format,
+                    "gate": a.gate,
                     "max_lookback_days": a.max_lookback_days,
                     "max_span_days": a.max_span_days,
                     "content_addressed": bool(a.content_addressed),
@@ -521,13 +607,24 @@ class ProviderSpec:
 
 @dataclass(frozen=True)
 class FetchRequest:
+    """Parameters for a single provider fetch run.
+
+    ``confirmation_handback`` defaults to ``False`` (off): when disabled, mid-run
+    confirmations never reopen or wait on the session and record outcome
+    ``"not_requested"`` in ``observed.confirmations`` so consumers can still
+    detect that a confirmation was encountered.
+    """
+
     period_start: date
     period_end: date
     explicit_range: bool = False
     artifacts: tuple[str, ...] = ()
     accounts: tuple[str, ...] = ()
     options: dict[str, Any] = field(default_factory=dict)
-    login_timeout_s: float = 600.0
+    login_timeout_s: float = DEFAULT_LOGIN_TIMEOUT_S
+    confirmation_timeout_s: float = DEFAULT_LOGIN_TIMEOUT_S
+    confirmation_handback: bool = False
+    include_gated_history: bool = False
     skip_existing: bool = False
     existing_keys: tuple[str, ...] = ()
 
@@ -550,9 +647,21 @@ class Artifact:
     meta: dict[str, str] = field(default_factory=dict)
     content_addressed: bool | None = None
     rows: int | None = None
+    title: str = ""
+    doc_type: str = ""
+    category: str = ""
+    scope: Literal["", "account", "multi", "one"] = ""
+    account_ref: str = ""
+    mask: str = ""
+    product: str = ""
+    facts_missing: tuple[str, ...] = ()
 
     def to_manifest_dict(self) -> dict[str, Any]:
-        """Serialize artifact metadata using a portable path relative to `manifest.json`."""
+        """Serialize artifact metadata using a portable path relative to `manifest.json`.
+
+        Per-file runtime facts (`title`, `doc_type`, `category`, `scope`, `account_ref`, `mask`, `currency`, `product`)
+        are emitted alongside legacy `rel`/`kind`, which remain for compatibility and are not used for placement.
+        """
         out: dict[str, Any] = {
             "artifact_id": self.artifact_id,
             "name": self.name,
@@ -564,10 +673,24 @@ class Artifact:
             "period": self.period,
             "valid": self.valid,
         }
-        for key in ("currency", "error", "observed_start", "observed_end"):
+        for key in (
+            "currency",
+            "error",
+            "observed_start",
+            "observed_end",
+            "title",
+            "doc_type",
+            "category",
+            "scope",
+            "account_ref",
+            "mask",
+            "product",
+        ):
             val = getattr(self, key)
             if val:
                 out[key] = val
+        if self.facts_missing:
+            out["facts_missing"] = list(self.facts_missing)
         if self.content_addressed is not None:
             out["content_addressed"] = self.content_addressed
         if self.rows is not None:
@@ -583,7 +706,16 @@ class Artifact:
 @dataclass(frozen=True)
 class FetchResult:
     provider: str
-    status: Literal["ok", "empty", "partial", "login_timeout", "window_closed", "host_busy", "error"]
+    status: Literal[
+        "ok",
+        "empty",
+        "partial",
+        "login_timeout",
+        "login_required",
+        "window_closed",
+        "host_busy",
+        "error",
+    ]
     stage_dir: Path | None
     manifest_path: Path | None
     artifacts: tuple[Artifact, ...] = ()

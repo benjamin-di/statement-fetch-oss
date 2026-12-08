@@ -63,8 +63,22 @@ class ExampleBankProvider:
                 allowed_hosts=(_host_of(self.base_url),),
             ),
             artifacts=(
-                ArtifactSpec(id="csv", default=True, description="Monthly transactions CSV", validator=validate_csv),
-                ArtifactSpec(id="pdf", default=True, description="Monthly statement PDF", validator=validate_pdf),
+                ArtifactSpec(
+                    id="csv",
+                    default=True,
+                    description="Monthly transactions CSV",
+                    validator=validate_csv,
+                    category="data_export",
+                    format="csv",
+                ),
+                ArtifactSpec(
+                    id="pdf",
+                    default=True,
+                    description="Monthly statement PDF",
+                    validator=validate_pdf,
+                    category="statement",
+                    format="pdf",
+                ),
             ),
             options=(
                 OptionSpec(name="account", type="str", default="checking", choices=("checking", "savings"), help="Account slug"),
@@ -100,6 +114,7 @@ class ExampleBankProvider:
                     kind=f"{account}-transactions",
                     period=period,
                     currency="USD",
+                    scope="one",
                     meta={"account": account},
                 )
                 if req.skip_existing
@@ -118,6 +133,7 @@ class ExampleBankProvider:
                     period=period,
                     filename=csv_name,
                     currency="USD",
+                    scope="one",
                     meta={"account": account},
                 )
 
@@ -129,6 +145,7 @@ class ExampleBankProvider:
                     artifact_id="pdf",
                     kind=f"{account}-statement",
                     period=f"{req.period_end:%Y-%m}",
+                    scope="one",
                     meta={"account": account},
                 )
                 if req.skip_existing
@@ -146,6 +163,7 @@ class ExampleBankProvider:
                     kind=f"{account}-statement",
                     period=f"{req.period_end:%Y-%m}",
                     filename=pdf_name,
+                    scope="one",
                     meta={"account": account},
                 )
 

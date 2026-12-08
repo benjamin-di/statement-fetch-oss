@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "statement-fetch"
-version = "2.4.0"
+version = "2.21.1"
 description = "Zero-LLM async fetcher, structural validator, and pluggable sink runner for statements, invoices, and documents from authenticated portals and apps."
 readme = "README.md"
 license = "MIT"

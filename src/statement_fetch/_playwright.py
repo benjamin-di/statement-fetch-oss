@@ -4,14 +4,17 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import json
 import logging
 import os
+import re
 import shutil
 import socket
 import sys
 import tempfile
 import time
 import weakref
+from collections import deque
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -19,6 +22,7 @@ from urllib.parse import urljoin, urlsplit
 
 from ._contracts import (
     Click,
+    ConfirmationInputBlockedError,
     DownloadMismatchError,
     DownloadTimeoutError,
     DownloadTrigger,
@@ -46,15 +50,21 @@ class _NativeLocator:
         *,
         selector: str = "",
         get_diagnostics: Callable[[], DiagnosticRecorder | None] | None = None,
+        check_input: Callable[[str], None] | None = None,
     ) -> None:
         self._loc = loc
         self._check_state = check_state
         self._selector = selector
         self._get_diagnostics = get_diagnostics
+        self._check_input = check_input
 
     def _check(self) -> None:
         if self._check_state is not None:
             self._check_state()
+
+    def _guard_input(self, action: str) -> None:
+        if self._check_input is not None:
+            self._check_input(action)
 
     def first(self) -> _NativeLocator:
         return _NativeLocator(
@@ -62,6 +72,7 @@ class _NativeLocator:
             self._check_state,
             selector=self._selector,
             get_diagnostics=self._get_diagnostics,
+            check_input=self._check_input,
         )
 
     def nth(self, index: int) -> _NativeLocator:
@@ -70,6 +81,7 @@ class _NativeLocator:
             self._check_state,
             selector=self._selector,
             get_diagnostics=self._get_diagnostics,
+            check_input=self._check_input,
         )
 
     async def count(self) -> int:
@@ -78,6 +90,7 @@ class _NativeLocator:
 
     async def click(self, *, timeout_ms: int = 10_000, force: bool = False) -> None:
         self._check()
+        self._guard_input("locator.click")
         kwargs: dict[str, Any] = {"timeout": timeout_ms}
         if force:
             kwargs["force"] = True
@@ -99,14 +112,17 @@ class _NativeLocator:
 
     async def fill(self, value: str, *, timeout_ms: int = 10_000) -> None:
         self._check()
+        self._guard_input("locator.fill")
         await self._loc.fill(value, timeout=timeout_ms)
 
     async def select_option(self, value: str, *, timeout_ms: int = 10_000) -> None:
         self._check()
+        self._guard_input("locator.select_option")
         await self._loc.select_option(value, timeout=timeout_ms)
 
     async def press(self, key: str, *, timeout_ms: int = 5_000) -> None:
         self._check()
+        self._guard_input("locator.press")
         await self._loc.press(key, timeout=timeout_ms)
 
     async def inner_text(self, *, timeout_ms: int = 5_000) -> str:
@@ -126,10 +142,12 @@ class _NativeFrameLocator:
         check_state: Callable[[], None] | None = None,
         *,
         get_diagnostics: Callable[[], DiagnosticRecorder | None] | None = None,
+        check_input: Callable[[str], None] | None = None,
     ) -> None:
         self._fl = fl
         self._check_state = check_state
         self._get_diagnostics = get_diagnostics
+        self._check_input = check_input
 
     def locator(self, selector: str) -> _NativeLocator:
         return _NativeLocator(
@@ -137,6 +155,7 @@ class _NativeFrameLocator:
             self._check_state,
             selector=selector,
             get_diagnostics=self._get_diagnostics,
+            check_input=self._check_input,
         )
 
     def frame_locator(self, selector: str) -> _NativeFrameLocator:
@@ -144,17 +163,23 @@ class _NativeFrameLocator:
             self._fl.frame_locator(selector),
             self._check_state,
             get_diagnostics=self._get_diagnostics,
+            check_input=self._check_input,
         )
 
 
 class _NativeKeyboard:
-    def __init__(self, kb: Any) -> None:
+    def __init__(self, kb: Any, *, check_input: Callable[[str], None] | None = None) -> None:
         self._kb = kb
+        self._check_input = check_input
 
     async def press(self, key: str) -> None:
+        if self._check_input is not None:
+            self._check_input("keyboard.press")
         await self._kb.press(key)
 
     async def type(self, text: str) -> None:
+        if self._check_input is not None:
+            self._check_input("keyboard.type")
         await self._kb.type(text)
 
 
@@ -166,6 +191,40 @@ def _supports_isolated_context(page: Any) -> bool:
         return "isolated_context" in inspect.signature(eval_fn).parameters
     except (TypeError, ValueError):
         return False
+
+
+_DOWNLOAD_CT_TOKENS = ("pdf", "csv", "excel", "spreadsheet", "zip", "octet-stream")
+_CD_FILENAME_RE = re.compile(
+    r"""filename\*\s*=\s*(?:[^'\s;]*'[^'\s;]*')?([^\s;]+)|filename\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s;]+))""",
+    re.IGNORECASE,
+)
+_SAFE_EXT_RE = re.compile(r"^\.[a-z][a-z0-9]{0,9}$")
+
+
+def _header_value(headers: Any, key: str) -> str:
+    if not isinstance(headers, Mapping):
+        return ""
+    direct = headers.get(key)
+    if direct is not None:
+        return str(direct)
+    low = key.lower()
+    for k, v in headers.items():
+        if str(k).lower() == low:
+            return str(v or "")
+    return ""
+
+
+def _extract_disposition_ext(raw_cd: str) -> str:
+    if not raw_cd:
+        return ""
+    m = _CD_FILENAME_RE.search(raw_cd)
+    if not m:
+        return ""
+    raw_name = next((g for g in m.groups() if g), "").strip().strip('"').strip("'")
+    if not raw_name:
+        return ""
+    ext = Path(raw_name).suffix.lower()
+    return ext if _SAFE_EXT_RE.fullmatch(ext) else ""
 
 
 class NativePage:
@@ -192,7 +251,90 @@ class NativePage:
         self._shared_context = bool(shared_context)
         self._download_scope = download_scope
         self._diagnostics: DiagnosticRecorder | None = diagnostics
+        self._flight_t0 = time.monotonic()
+        self._flight_events: deque[dict[str, Any]] = deque(maxlen=50)
+        self._flight_listeners: list[tuple[str, Any]] = []
+        self._attach_flight_listeners(page)
+        self._handback_active: bool = False
         self._sync_url()
+
+    def _attach_flight_listeners(self, page: Any) -> None:
+        if page is None or not callable(getattr(page, "on", None)):
+            return
+
+        def _on_response(resp: Any) -> None:
+            try:
+                status = int(getattr(resp, "status", 0) or 0)
+                headers = getattr(resp, "headers", None)
+                raw_ct = _header_value(headers, "content-type")
+                content_type = raw_ct.split(";", 1)[0].strip().lower()[:80]
+                raw_cd = _header_value(headers, "content-disposition")
+                is_download = any(tok in content_type for tok in _DOWNLOAD_CT_TOKENS) or ("attachment" in raw_cd.lower())
+                if status < 400 and not is_download:
+                    return
+                req = getattr(resp, "request", None)
+                method = str(getattr(req, "method", "") or "").upper()[:16]
+                url = redact_url_host_path(str(getattr(resp, "url", "") or ""))
+                t_ms = max(0, round((time.monotonic() - self._flight_t0) * 1000))
+                self._flight_events.append({
+                    "t_ms": t_ms,
+                    "kind": "response",
+                    "method": method,
+                    "url": url,
+                    "status": status,
+                    "content_type": content_type,
+                    "disposition_ext": _extract_disposition_ext(raw_cd),
+                })
+            except Exception:
+                pass
+
+        def _on_console(msg: Any) -> None:
+            try:
+                raw_type = getattr(msg, "type", "")
+                msg_type = raw_type() if callable(raw_type) else raw_type
+                if str(msg_type or "").lower() != "error":
+                    return
+                raw_text = getattr(msg, "text", "")
+                text = raw_text() if callable(raw_text) else raw_text
+                t_ms = max(0, round((time.monotonic() - self._flight_t0) * 1000))
+                self._flight_events.append({
+                    "t_ms": t_ms,
+                    "kind": "console_error",
+                    "text": redact_text(str(text or ""), max_len=160),
+                })
+            except Exception:
+                pass
+
+        def _on_pageerror(exc: Any) -> None:
+            try:
+                t_ms = max(0, round((time.monotonic() - self._flight_t0) * 1000))
+                self._flight_events.append({
+                    "t_ms": t_ms,
+                    "kind": "pageerror",
+                    "text": redact_text(str(exc), max_len=160),
+                })
+            except Exception:
+                pass
+
+        for ev_name, cb in (("response", _on_response), ("console", _on_console), ("pageerror", _on_pageerror)):
+            with contextlib.suppress(Exception):
+                page.on(ev_name, cb)
+                self._flight_listeners.append((ev_name, cb))
+
+    def _detach_flight_listeners(self, page: Any) -> None:
+        listeners, self._flight_listeners = list(self._flight_listeners), []
+        if page is None or not callable(getattr(page, "remove_listener", None)):
+            return
+        for ev_name, cb in listeners:
+            with contextlib.suppress(Exception):
+                page.remove_listener(ev_name, cb)
+
+    def debug_artifacts(self) -> dict[str, str]:
+        if not self._flight_events:
+            return {}
+        return {
+            "network-errors.json": json.dumps({"events": list(self._flight_events)}, indent=2) + "\n",
+        }
 
     def attach_diagnostics(self, recorder: DiagnosticRecorder | None) -> None:
         self._diagnostics = recorder
@@ -208,7 +350,10 @@ class NativePage:
                 self._diagnostics.set_url(raw_url)
 
     def bind_page(self, page: Any) -> None:
-        self._page = page
+        if page is not self._page:
+            self._detach_flight_listeners(self._page)
+            self._page = page
+            self._attach_flight_listeners(page)
         self._has_isolated_ctx = _supports_isolated_context(page)
         self._sync_url()
 
@@ -222,10 +367,14 @@ class NativePage:
         if self._page.is_closed():
             raise WindowClosedError("Browser window was closed")
 
+    def _check_input_allowed(self, action: str = "input") -> None:
+        if self._handback_active:
+            raise ConfirmationInputBlockedError(f"Refused {action} while confirmation hand-back is active.")
+
     @property
     def keyboard(self) -> Keyboard:
         self._check_state()
-        return _NativeKeyboard(self._page.keyboard)
+        return _NativeKeyboard(self._page.keyboard, check_input=self._check_input_allowed)
 
     async def url(self) -> str:
         self._check_state()
@@ -236,6 +385,7 @@ class NativePage:
 
     async def goto(self, url: str, *, wait_until: str = "domcontentloaded", timeout_ms: int = 25_000) -> None:
         self._check_state()
+        self._check_input_allowed("goto")
         t0 = time.monotonic()
         target_redacted = redact_url_host_path(url)
         try:
@@ -286,6 +436,7 @@ class NativePage:
             self._check_state,
             selector=selector,
             get_diagnostics=self._get_diagnostics,
+            check_input=self._check_input_allowed,
         )
 
     def frame_locator(self, selector: str) -> FrameLocator:
@@ -293,6 +444,7 @@ class NativePage:
             self._page.frame_locator(selector),
             self._check_state,
             get_diagnostics=self._get_diagnostics,
+            check_input=self._check_input_allowed,
         )
 
     async def wait_for_selector(self, selector: str, *, timeout_ms: int = 15_000) -> None:
@@ -345,6 +497,7 @@ class NativePage:
         timeout_s: float = 30.0,
     ) -> Path:
         self._check_state()
+        self._check_input_allowed("download")
         self._dl_seq += 1
         seq = self._dl_seq
         t0 = time.monotonic()
@@ -536,6 +689,7 @@ async def _attach_cdp_host_guard(
     allowed_hosts: tuple[str, ...],
     *,
     tasks: set[asyncio.Task[Any]] | None = None,
+    sessions: list[Any] | None = None,
 ) -> bool:
     """Enforce top-level Document host confinement via native Chromium CDP `Fetch.enable`.
 
@@ -574,6 +728,8 @@ async def _attach_cdp_host_guard(
         main_frame_id = str(((tree or {}).get("frameTree") or {}).get("frame", {}).get("id") or "")
         cdp.on("Fetch.requestPaused", lambda p: _spawn_task(task_bag, _on_paused(p)))
         await cdp.send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": "Request"}]})
+        if sessions is not None:
+            sessions.append(cdp)
     except Exception as exc:
         if cdp is not None and hasattr(cdp, "detach"):
             with contextlib.suppress(Exception):
@@ -1217,14 +1373,19 @@ class CdpChromeHost:
         self,
         *,
         cdp_url: str = "",
+        reuse_tab: bool = False,
         playwright_factory: Callable[[], Any] | None = None,
     ) -> None:
         self._cdp_url = validate_cdp_url(cdp_url) if (cdp_url or "").strip() else ""
+        self._reuse_tab = bool(reuse_tab)
         self._factory = playwright_factory
         self._pw_cm: Any = None
         self._browser: Any = None
         self._browser_cdp: Any = None
         self._owned_pages: list[Any] = []
+        self._page_cdp_sessions: list[Any] = []
+        self._attached_page_listeners: list[tuple[Any, str, Any]] = []
+        self._native_page_ref: weakref.ref[NativePage] | None = None
         self._dl_dir: Path | None = None
         self._cdp_artifacts_dir: Path | None = None
         self._guard_tasks: set[asyncio.Task[Any]] = set()
@@ -1304,12 +1465,56 @@ class CdpChromeHost:
                     # Immediately restore default download behavior so user downloads in unrelated tabs
                     # are never redirected to Playwright's temporary artifacts directory and deleted on close.
                     await self._set_download_behavior("default")
-            ctx = self._browser.contexts[0] if self._browser.contexts else await self._browser.new_context(accept_downloads=True)
-            page = await ctx.new_page()
-            self._owned_pages = [page]
-            guarded = await _attach_cdp_host_guard(ctx, page, allowed_hosts, tasks=self._guard_tasks)
+            if self._reuse_tab:
+                if not self._browser.contexts:
+                    raise RuntimeError(
+                        f"reuse_tab=true found no open tab matching allowed_hosts={allowed_hosts!r}."
+                    )
+                matches: list[tuple[Any, Any]] = []
+                for cand_ctx in list(self._browser.contexts):
+                    for candidate in list(getattr(cand_ctx, "pages", ()) or ()):
+                        is_closed_fn = getattr(candidate, "is_closed", None)
+                        if callable(is_closed_fn) and is_closed_fn():
+                            continue
+                        cand_url = str(getattr(candidate, "url", "") or "").strip()
+                        if not cand_url or cand_url.lower().startswith(("about:", "data:", "blob:")):
+                            continue
+                        if allowed_document(cand_url, hosts=allowed_hosts):
+                            matches.append((cand_ctx, candidate))
+                if len(matches) == 0:
+                    raise RuntimeError(
+                        f"reuse_tab=true found no open tab matching allowed_hosts={allowed_hosts!r}."
+                    )
+                if len(matches) > 1:
+                    raise RuntimeError(
+                        f"reuse_tab=true found {len(matches)} open tabs matching allowed_hosts={allowed_hosts!r} "
+                        "(ambiguous; close extra tabs first)."
+                    )
+                ctx, page = matches[0]
+                self._owned_pages = []
+            else:
+                ctx = self._browser.contexts[0] if self._browser.contexts else await self._browser.new_context(accept_downloads=True)
+                page = await ctx.new_page()
+                self._owned_pages = [page]
+            guarded = await _attach_cdp_host_guard(
+                ctx,
+                page,
+                allowed_hosts,
+                tasks=self._guard_tasks,
+                sessions=self._page_cdp_sessions,
+            )
             if not guarded:
                 raise RuntimeError("Failed to attach CDP Fetch host guard to attached Chrome tab.")
+            if self._reuse_tab:
+                post_url = str(getattr(page, "url", "") or "").strip()
+                if (
+                    not post_url
+                    or post_url.lower().startswith(("about:", "data:", "blob:"))
+                    or not allowed_document(post_url, hosts=allowed_hosts)
+                ):
+                    raise RuntimeError(
+                        f"Reused Chrome tab navigated outside allowed_hosts={allowed_hosts!r} during guard attach."
+                    )
 
             seen_popups: set[int] = {id(page)}
 
@@ -1350,8 +1555,10 @@ class CdpChromeHost:
 
             if hasattr(page, "on"):
                 page.on("popup", _on_popup)
-            await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-            return NativePage(
+                self._attached_page_listeners.append((page, "popup", _on_popup))
+            if not self._reuse_tab:
+                await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+            native_page = NativePage(
                 page,
                 self._dl_dir,
                 allowed_hosts=allowed_hosts,
@@ -1359,19 +1566,36 @@ class CdpChromeHost:
                 shared_context=True,
                 download_scope=self._scoped_download_behavior if self._browser_cdp is not None else None,
             )
+            self._native_page_ref = weakref.ref(native_page)
+            return native_page
         except BaseException:
             await self.close()
             raise
 
     async def close(self) -> None:
         async def _teardown() -> None:
+            npage = self._native_page_ref() if self._native_page_ref is not None else None
+            self._native_page_ref = None
+            if npage is not None:
+                npage._detach_flight_listeners(npage._page)
+            listeners, self._attached_page_listeners = list(self._attached_page_listeners), []
+            for pg_obj, ev_name, cb in listeners:
+                if callable(getattr(pg_obj, "remove_listener", None)):
+                    with contextlib.suppress(Exception):
+                        pg_obj.remove_listener(ev_name, cb)
+            page_cdps, self._page_cdp_sessions = list(self._page_cdp_sessions), []
+            for pcdp in reversed(page_cdps):
+                with contextlib.suppress(asyncio.TimeoutError, Exception):
+                    await asyncio.wait_for(pcdp.send("Fetch.disable"), timeout=2.0)
+                with contextlib.suppress(asyncio.TimeoutError, Exception):
+                    await asyncio.wait_for(pcdp.detach(), timeout=2.0)
             await _cancel_tasks(self._guard_tasks)
-            with contextlib.suppress(Exception):
-                await self._set_download_behavior("default")
+            with contextlib.suppress(asyncio.TimeoutError, Exception):
+                await asyncio.wait_for(self._set_download_behavior("default"), timeout=2.0)
             if self._browser_cdp is not None:
                 bcdp, self._browser_cdp = self._browser_cdp, None
-                with contextlib.suppress(Exception):
-                    await bcdp.detach()
+                with contextlib.suppress(asyncio.TimeoutError, Exception):
+                    await asyncio.wait_for(bcdp.detach(), timeout=2.0)
             owned, self._owned_pages = list(self._owned_pages), []
             for pg in reversed(owned):
                 with contextlib.suppress(Exception):
@@ -1515,7 +1739,7 @@ class CdpChromeHostPlugin:
 
     id = "chrome-attach"
     target_kind = "web"
-    _ALLOWED_KEYS = frozenset({"cdp_url"})
+    _ALLOWED_KEYS = frozenset({"cdp_url", "reuse_tab"})
 
     def validate_config(self, config: Mapping[str, str] | None = None) -> None:
         cfg = dict(config or {})
@@ -1524,11 +1748,14 @@ class CdpChromeHostPlugin:
             raise ValueError(f"Unknown host option(s) for {self.id!r}: {', '.join(unknown)}")
         if "cdp_url" in cfg:
             validate_cdp_url(cfg["cdp_url"])
+        if "reuse_tab" in cfg:
+            _parse_bool_opt(cfg["reuse_tab"], key="reuse_tab")
 
     def create(self, config: Mapping[str, str] | None = None) -> CdpChromeHost:
         self.validate_config(config)
         cfg = dict(config or {})
-        return CdpChromeHost(cdp_url=(cfg.get("cdp_url") or "").strip())
+        reuse_tab = _parse_bool_opt(cfg["reuse_tab"], key="reuse_tab") if "reuse_tab" in cfg else False
+        return CdpChromeHost(cdp_url=(cfg.get("cdp_url") or "").strip(), reuse_tab=reuse_tab)
 
     def check_health(self, config: Mapping[str, str] | None = None) -> dict[str, Any]:
         self.validate_config(config)

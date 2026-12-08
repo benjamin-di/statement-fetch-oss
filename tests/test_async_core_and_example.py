@@ -6,6 +6,7 @@ import concurrent.futures
 import json
 import os
 import stat
+import time
 import urllib.request
 from dataclasses import dataclass
 from datetime import date
@@ -629,9 +630,17 @@ def test_provider_spec_to_dict_and_cli_providers_json(capsys):
     data = spec.to_dict()
     assert data["id"] == "example-bank"
     assert data["display_name"] == spec.display_name
+    assert data["runner"] == "browser"
     assert data["allowed_hosts"] == list(spec.allowed_hosts)
     assert isinstance(data["artifacts"], list) and len(data["artifacts"]) == len(spec.artifacts)
     assert all("validator" not in a for a in data["artifacts"])
+    by_aid = {a["id"]: a for a in data["artifacts"]}
+    assert by_aid["csv"]["category"] == "data_export"
+    assert by_aid["csv"]["format"] == "csv"
+    assert by_aid["csv"]["gate"] == ""
+    assert by_aid["pdf"]["category"] == "statement"
+    assert by_aid["pdf"]["format"] == "pdf"
+    assert by_aid["pdf"]["gate"] == ""
     assert isinstance(data["options"], list)
     assert isinstance(data["supports_accounts"], bool)
 
@@ -640,6 +649,56 @@ def test_provider_spec_to_dict_and_cli_providers_json(capsys):
     payload = json.loads(capsys.readouterr().out)
     ex = next(p for p in payload["providers"] if p["id"] == "example-bank")
     assert ex == data
+
+
+def test_artifact_spec_catalog_fields_defaults_and_validation():
+    default_art = api.ArtifactSpec(id="custom")
+    assert default_art.category == "other"
+    assert default_art.format == ""
+    assert default_art.gate == ""
+
+    # Pre-existing 11-field positional construction stays backward-compatible
+    pos_art = api.ArtifactSpec(
+        "x",
+        True,
+        "desc",
+        None,
+        ("alias1",),
+        "range",
+        "monthly",
+        180,
+        90,
+        False,
+        True,
+    )
+    assert pos_art.id == "x"
+    assert pos_art.max_lookback_days == 180
+    assert pos_art.max_span_days == 90
+    assert pos_art.content_addressed is False
+    assert pos_art.archive is True
+    assert pos_art.category == "other"
+    assert pos_art.format == ""
+    assert pos_art.gate == ""
+
+    # Category and gate closed sets are exported from statement_fetch.api
+    assert "statement" in api.VALID_ARTIFACT_CATEGORIES
+    assert "confirmation" in api.VALID_ARTIFACT_GATES
+
+    # Open format token shape accepts standard and third-party formats (e.g. OFX, MT940)
+    for fmt in ("", "pdf", "csv", "xlsx", "xls", "json", "xml", "html", "zip", "ofx", "mt940", "xls_html"):
+        assert api.ArtifactSpec(id="ok", format=fmt).format == fmt
+
+    for bad_fmt in ("PDF", "pdf/a", "a-b", "_pdf", "a" * 17, "csv "):
+        with pytest.raises(ValueError, match="Invalid artifact format"):
+            api.ArtifactSpec(id="bad-fmt", format=bad_fmt)
+    with pytest.raises(ValueError, match="Invalid artifact category"):
+        api.ArtifactSpec(id="bad-cat", category="bogus")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid artifact gate"):
+        api.ArtifactSpec(id="bad-gate", gate="sms")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid artifact period_mode"):
+        api.ArtifactSpec(id="bad-pm", period_mode="weekly")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid artifact cadence"):
+        api.ArtifactSpec(id="bad-cad", cadence="weekly")  # type: ignore[arg-type]
 
 
 def test_validate_zip_bounds_traversal_and_inspect(tmp_path: Path):
@@ -1216,12 +1275,14 @@ def test_open_target_protocol_validation_auto_resolution_login_waiter_and_host_b
     assert custom_prov.spec.allowed_hosts == ()
     spec_dict = custom_prov.spec.to_dict()
     assert spec_dict["target_kind"] == "ios"
+    assert spec_dict["runner"] == "ios"
     assert spec_dict["display_label"] == "com.example.bank"
     assert spec_dict["target"] == {"kind": "ios", "bundle_id": "com.example.bank"}
     assert "login_url" not in spec_dict and "allowed_hosts" not in spec_dict
 
     web_dict = ExampleBankProvider().spec.to_dict()
     assert web_dict["target_kind"] == "web"
+    assert web_dict["runner"] == "browser"
     assert web_dict["display_label"] == web_dict["login_url"]
     assert web_dict["target"]["login_url"] == web_dict["login_url"]
     assert web_dict["target"]["allowed_hosts"] == web_dict["allowed_hosts"]
@@ -1748,3 +1809,947 @@ def test_version_reporting_surfaces(tmp_path: Path, monkeypatch, capsys):
     assert cli._run_fetch(err_args, registry=reg) == api.EXIT_USAGE
     err_out = json.loads(capsys.readouterr().out)
     assert err_out["version"] == expected_version
+
+
+# ---------------------------------------------------------------------------
+# Mid-run confirmation hand-back tests (public core contracts & runner)
+# ---------------------------------------------------------------------------
+
+
+class _ConfirmFakeKeyboard:
+    def __init__(self, page: _ConfirmFakePage) -> None:
+        self._page = page
+
+    async def press(self, key: str) -> None:
+        self._page._record_input("keyboard.press", key)
+
+    async def type(self, text: str) -> None:
+        self._page._record_input("keyboard.type", text)
+
+
+class _ConfirmFakeLocator:
+    def __init__(self, page: _ConfirmFakePage, selector: str) -> None:
+        self._page = page
+        self._selector = selector
+
+    def first(self) -> _ConfirmFakeLocator:
+        return self
+
+    def nth(self, index: int) -> _ConfirmFakeLocator:
+        return self
+
+    async def count(self) -> int:
+        return 1
+
+    async def click(self, *, timeout_ms: int = 10_000, force: bool = False) -> None:
+        self._page._record_input("locator.click", self._selector)
+
+    async def fill(self, value: str, *, timeout_ms: int = 10_000) -> None:
+        self._page._record_input("locator.fill", self._selector)
+
+    async def select_option(self, value: str, *, timeout_ms: int = 10_000) -> None:
+        self._page._record_input("locator.select_option", self._selector)
+
+    async def press(self, key: str, *, timeout_ms: int = 5_000) -> None:
+        self._page._record_input("locator.press", self._selector)
+
+    async def inner_text(self, *, timeout_ms: int = 5_000) -> str:
+        return ""
+
+    async def get_attribute(self, name: str, *, timeout_ms: int = 5_000) -> str | None:
+        return None
+
+
+class _ConfirmFakePage:
+    """Fake session implementing `Page`, `LoginWaiter`, and `ConfirmationWaiter` with input guard."""
+
+    def __init__(self, *, support_confirmation: bool = True) -> None:
+        self._url = "https://example-bank.test/dashboard"
+        self.handback_active = False
+        self.input_events: list[tuple[str, str]] = []
+        self.input_events_during_wait: list[tuple[str, str]] = []
+        self.wait_calls: list[dict[str, Any]] = []
+        self.logged_off = False
+        self._support_confirmation = support_confirmation
+        self._keyboard = _ConfirmFakeKeyboard(self)
+
+    def _record_input(self, op: str, detail: str = "") -> None:
+        if self.handback_active:
+            self.input_events_during_wait.append((op, detail))
+            raise api.ConfirmationInputBlockedError(f"Refused {op} while confirmation hand-back is active.")
+        self.input_events.append((op, detail))
+
+    @property
+    def keyboard(self) -> _ConfirmFakeKeyboard:
+        return self._keyboard
+
+    async def url(self) -> str:
+        return self._url
+
+    async def goto(self, url: str, *, wait_until: str = "domcontentloaded", timeout_ms: int = 25_000) -> None:
+        self._record_input("goto", url)
+        self._url = url
+
+    async def evaluate(self, expression: str, arg: Any = None, *, timeout_s: float = 60.0) -> Any:
+        return None
+
+    def locator(self, selector: str) -> _ConfirmFakeLocator:
+        return _ConfirmFakeLocator(self, selector)
+
+    def frame_locator(self, selector: str) -> Any:
+        return self
+
+    async def wait_for_selector(self, selector: str, *, timeout_ms: int = 15_000) -> None:
+        return None
+
+    async def sleep(self, seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    async def download(self, trigger: Any, *, suffixes: tuple[str, ...] = (), timeout_s: float = 30.0) -> Path:
+        self._record_input("download", repr(trigger))
+        raise NotImplementedError
+
+    async def fetch_bytes(
+        self,
+        url: str,
+        *,
+        same_origin_only: bool = True,
+        timeout_s: float = 45.0,
+        max_bytes: int = 32 * 1024 * 1024,
+    ) -> tuple[bytes, str]:
+        return b"", ""
+
+    async def wait_for_login(
+        self,
+        check_logged_in: Any,
+        *,
+        display_name: str,
+        timeout_s: float,
+        poll_interval: float,
+        on_waiting: Any,
+        is_post_login_url: Any = None,
+    ) -> bool:
+        return True
+
+    async def wait_for_confirmation(
+        self,
+        check_cleared: Any,
+        *,
+        artifact_id: str,
+        reason: str,
+        display_name: str,
+        timeout_s: float,
+        poll_interval: float,
+        on_waiting: Any,
+    ) -> bool:
+        self.wait_calls.append(
+            {
+                "artifact_id": artifact_id,
+                "reason": reason,
+                "display_name": display_name,
+                "timeout_s": timeout_s,
+            }
+        )
+        on_waiting()
+        self.handback_active = True
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        try:
+            while True:
+                if await check_cleared():
+                    return True
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                await asyncio.sleep(min(poll_interval, max(0.005, rem)))
+        finally:
+            self.handback_active = False
+
+
+class _UnsupportedConfirmPage(_ConfirmFakePage):
+    """Fake session without `ConfirmationWaiter`."""
+
+    wait_for_confirmation = None  # type: ignore[assignment]
+
+
+class _ConfirmFakeHost:
+    name = "fake-confirm"
+    target_kind = "web"
+
+    def __init__(self, page: Any) -> None:
+        self._page = page
+        self.closed = False
+
+    async def open(self, target: Any) -> Any:
+        return self._page
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _make_confirm_spec() -> api.ProviderSpec:
+    return api.ProviderSpec(
+        id="confirm-bank",
+        display_name="Confirm Bank",
+        target=api.WebTarget(
+            login_url="https://example-bank.test/login",
+            allowed_hosts=("example-bank.test",),
+        ),
+        artifacts=(
+            api.ArtifactSpec(id="doc_a", default=True, description="Document A"),
+            api.ArtifactSpec(id="doc_b", default=True, description="Document B"),
+        ),
+    )
+
+
+def test_confirmation_handback_off_by_default_records_not_requested(tmp_path: Path):
+    page = _ConfirmFakePage()
+    host = _ConfirmFakeHost(page)
+
+    class _Provider:
+        spec = _make_confirm_spec()
+
+        async def is_logged_in(self, session: Any) -> bool:
+            return True
+
+        async def fetch(self, session: Any, req: api.FetchRequest, stage: api.Stage) -> None:
+            async def _cleared() -> bool:
+                return True
+
+            outcome = await stage.wait_for_confirmation("doc_a", "sms-confirmation-required", _cleared)
+            assert outcome == "not_requested"
+            stage.skip("doc_a", "sms-confirmation-required", exhausted=False)
+            stage.add_bytes(b"%PDF-1.4 b", artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
+
+        async def logoff(self, session: Any) -> None:
+            session.logged_off = True
+
+    req = api.FetchRequest(period_start=date(2026, 10, 1), period_end=date(2026, 10, 31))
+    assert req.confirmation_handback is False
+    res = asyncio.run(api.run_async_fetch(_Provider(), host, req, stage_dir=tmp_path / "stage"))
+
+    assert res.status == "partial"
+    assert page.wait_calls == []
+    assert page.logged_off is True
+    _, manifest = api.load_manifest(res.manifest_path)
+    assert manifest["observed"]["confirmations"] == [
+        {
+            "artifact": "doc_a",
+            "reason": "sms-confirmation-required",
+            "outcome": "not_requested",
+            "waited_s": 0.0,
+        }
+    ]
+
+
+def test_confirmation_handback_cleared_stages_doc_records_manifest_and_keeps_hands_off(tmp_path: Path):
+    assert api.DEFAULT_LOGIN_TIMEOUT_S == 600.0
+    assert isinstance(_ConfirmFakePage(), api.ConfirmationWaiter)
+    assert not isinstance(_UnsupportedConfirmPage(), api.ConfirmationWaiter)
+
+    page = _ConfirmFakePage()
+    host = _ConfirmFakeHost(page)
+    stages: list[str] = []
+    polls = {"n": 0}
+    blocked_input_during_wait = {"raised": False}
+
+    class _Provider:
+        spec = _make_confirm_spec()
+
+        async def is_logged_in(self, session: Any) -> bool:
+            return True
+
+        async def fetch(self, session: Any, req: api.FetchRequest, stage: api.Stage) -> None:
+            async def _cleared() -> bool:
+                polls["n"] += 1
+                if polls["n"] == 1:
+                    assert await session.url() == "https://example-bank.test/dashboard"
+                    try:
+                        await session.locator("#send-code").click()
+                    except api.ConfirmationInputBlockedError:
+                        blocked_input_during_wait["raised"] = True
+                    return False
+                return True
+
+            outcome = await stage.wait_for_confirmation("doc_a", "sms-code-required", _cleared)
+            assert outcome == "cleared"
+            stage.add_bytes(b"%PDF-1.4 cleared", artifact_id="doc_a", kind="doc_a", period="2026-10", filename="doc-a.pdf")
+            stage.add_bytes(b"%PDF-1.4 other", artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
+
+        async def logoff(self, session: Any) -> None:
+            session.logged_off = True
+
+    req = api.FetchRequest(
+        period_start=date(2026, 10, 1),
+        period_end=date(2026, 10, 31),
+        confirmation_handback=True,
+        confirmation_timeout_s=5.0,
+    )
+    res = asyncio.run(
+        api.run_async_fetch(
+            _Provider(),
+            host,
+            req,
+            stage_dir=tmp_path / "stage",
+            on_stage=stages.append,
+            poll_interval=0.01,
+        )
+    )
+
+    assert res.status == "ok"
+    assert sorted(a.artifact_id for a in res.artifacts) == ["doc_a", "doc_b"]
+    assert "confirmation_waiting" in stages
+    assert blocked_input_during_wait["raised"] is True
+    assert page.input_events == []
+    assert page.logged_off is True
+    assert host.closed is True
+
+    _, manifest = api.load_manifest(res.manifest_path)
+    assert manifest["schema_version"] == 1
+    assert manifest["api_version"] == 2
+    assert "observed" in manifest
+    confs = manifest["observed"]["confirmations"]
+    assert len(confs) == 1
+    assert confs[0]["artifact"] == "doc_a"
+    assert confs[0]["reason"] == "sms-code-required"
+    assert confs[0]["outcome"] == "cleared"
+    assert isinstance(confs[0]["waited_s"], (int, float))
+    assert confs[0]["waited_s"] >= 0
+
+
+def test_confirmation_handback_absent_from_manifest_when_unused(tmp_path: Path):
+    page = _ConfirmFakePage()
+    host = _ConfirmFakeHost(page)
+
+    class _Provider:
+        spec = _make_confirm_spec()
+
+        async def is_logged_in(self, session: Any) -> bool:
+            return True
+
+        async def fetch(self, session: Any, req: api.FetchRequest, stage: api.Stage) -> None:
+            stage.add_bytes(b"%PDF-1.4 a", artifact_id="doc_a", kind="doc_a", period="2026-10", filename="doc-a.pdf")
+            stage.add_bytes(b"%PDF-1.4 b", artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
+
+        async def logoff(self, session: Any) -> None:
+            session.logged_off = True
+
+    req = api.FetchRequest(period_start=date(2026, 10, 1), period_end=date(2026, 10, 31))
+    res = asyncio.run(api.run_async_fetch(_Provider(), host, req, stage_dir=tmp_path / "stage"))
+    assert res.status == "ok"
+    _, manifest = api.load_manifest(res.manifest_path)
+    assert "observed" not in manifest
+
+
+def test_confirmation_handback_timeout_preserves_other_artifacts_and_runs_logoff(tmp_path: Path):
+    page = _ConfirmFakePage()
+    host = _ConfirmFakeHost(page)
+
+    class _Provider:
+        spec = _make_confirm_spec()
+
+        async def is_logged_in(self, session: Any) -> bool:
+            return True
+
+        async def fetch(self, session: Any, req: api.FetchRequest, stage: api.Stage) -> None:
+            async def _never_cleared() -> bool:
+                return False
+
+            outcome = await stage.wait_for_confirmation("doc_a", "sms-confirmation-required", _never_cleared)
+            assert outcome == "timed_out"
+            stage.skip("doc_a", "sms-confirmation-required", exhausted=False)
+            stage.record_coverage(
+                "doc_a",
+                covered_from="",
+                covered_to="",
+                exhausted=False,
+                truncated_reason="sms-confirmation-required",
+            )
+            stage.add_bytes(b"%PDF-1.4 b", artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
+
+        async def logoff(self, session: Any) -> None:
+            session.logged_off = True
+
+    req = api.FetchRequest(
+        period_start=date(2026, 10, 1),
+        period_end=date(2026, 10, 31),
+        confirmation_handback=True,
+        confirmation_timeout_s=0.05,
+    )
+    res = asyncio.run(
+        api.run_async_fetch(_Provider(), host, req, stage_dir=tmp_path / "stage", poll_interval=0.01)
+    )
+
+    assert res.status == "partial"
+    assert [a.artifact_id for a in res.artifacts] == ["doc_b"]
+    assert {"artifact": "doc_a", "reason": "sms-confirmation-required"} in res.skipped
+    assert res.coverage["doc_a"]["exhausted"] is False
+    assert res.coverage["doc_a"]["truncated_reason"] == "sms-confirmation-required"
+    assert res.coverage["doc_b"]["exhausted"] is True
+    assert page.logged_off is True
+    assert host.closed is True
+
+    _, manifest = api.load_manifest(res.manifest_path)
+    assert manifest["observed"]["confirmations"][0]["outcome"] == "timed_out"
+    assert manifest["observed"]["confirmations"][0]["waited_s"] >= 0.03
+
+
+def test_confirmation_handback_unsupported_session_returns_unsupported(tmp_path: Path):
+    page = _UnsupportedConfirmPage()
+    host = _ConfirmFakeHost(page)
+
+    class _Provider:
+        spec = _make_confirm_spec()
+
+        async def is_logged_in(self, session: Any) -> bool:
+            return True
+
+        async def fetch(self, session: Any, req: api.FetchRequest, stage: api.Stage) -> None:
+            async def _cleared() -> bool:
+                return True
+
+            outcome = await stage.wait_for_confirmation("doc_a", "sms-confirmation-required", _cleared)
+            assert outcome == "unsupported"
+            stage.skip("doc_a", "sms-confirmation-required", exhausted=False)
+            stage.add_bytes(b"%PDF-1.4 b", artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
+
+        async def logoff(self, session: Any) -> None:
+            session.logged_off = True
+
+    req = api.FetchRequest(
+        period_start=date(2026, 10, 1),
+        period_end=date(2026, 10, 31),
+        confirmation_handback=True,
+    )
+    res = asyncio.run(api.run_async_fetch(_Provider(), host, req, stage_dir=tmp_path / "stage"))
+
+    assert res.status == "partial"
+    assert page.logged_off is True
+    _, manifest = api.load_manifest(res.manifest_path)
+    assert manifest["observed"]["confirmations"] == [
+        {
+            "artifact": "doc_a",
+            "reason": "sms-confirmation-required",
+            "outcome": "unsupported",
+            "waited_s": 0.0,
+        }
+    ]
+
+
+def test_confirmation_handback_shared_budget_across_two_prompts(tmp_path: Path):
+    page = _ConfirmFakePage()
+    host = _ConfirmFakeHost(page)
+
+    class _Provider:
+        spec = _make_confirm_spec()
+
+        async def is_logged_in(self, session: Any) -> bool:
+            return True
+
+        async def fetch(self, session: Any, req: api.FetchRequest, stage: api.Stage) -> None:
+            t0 = time.monotonic()
+
+            async def _clear_after_delay() -> bool:
+                return (time.monotonic() - t0) >= 0.08
+
+            first = await stage.wait_for_confirmation("doc_a", "sms-code", _clear_after_delay, key="acct-1")
+            assert first == "cleared"
+
+            async def _never() -> bool:
+                return False
+
+            second = await stage.wait_for_confirmation("doc_a", "sms-code", _never, key="acct-2")
+            assert second == "timed_out"
+            stage.skip("doc_a", "sms-code", exhausted=False)
+            stage.add_bytes(b"%PDF-1.4 b", artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
+
+        async def logoff(self, session: Any) -> None:
+            session.logged_off = True
+
+    req = api.FetchRequest(
+        period_start=date(2026, 10, 1),
+        period_end=date(2026, 10, 31),
+        confirmation_handback=True,
+        confirmation_timeout_s=0.14,
+    )
+    res = asyncio.run(
+        api.run_async_fetch(_Provider(), host, req, stage_dir=tmp_path / "stage", poll_interval=0.01)
+    )
+
+    assert len(page.wait_calls) == 2
+    assert page.wait_calls[1]["timeout_s"] < page.wait_calls[0]["timeout_s"]
+    assert page.wait_calls[1]["timeout_s"] <= 0.08
+    _, manifest = api.load_manifest(res.manifest_path)
+    confs = manifest["observed"]["confirmations"]
+    assert [c["outcome"] for c in confs] == ["cleared", "timed_out"]
+
+
+def test_confirmation_handback_reappearing_prompt_not_waited_in_loop(tmp_path: Path):
+    page = _ConfirmFakePage()
+    host = _ConfirmFakeHost(page)
+
+    class _Provider:
+        spec = _make_confirm_spec()
+
+        async def is_logged_in(self, session: Any) -> bool:
+            return True
+
+        async def fetch(self, session: Any, req: api.FetchRequest, stage: api.Stage) -> None:
+            async def _cleared() -> bool:
+                return True
+
+            first = await stage.wait_for_confirmation("doc_a", "sms-code", _cleared, key="step-1")
+            assert first == "cleared"
+            # Same prompt reappears after being cleared -> must NOT wait again.
+            second = await stage.wait_for_confirmation("doc_a", "sms-code", _cleared, key="step-1")
+            assert second == "timed_out"
+            stage.skip("doc_a", "sms-code", exhausted=False)
+            stage.add_bytes(b"%PDF-1.4 b", artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
+
+        async def logoff(self, session: Any) -> None:
+            session.logged_off = True
+
+    req = api.FetchRequest(
+        period_start=date(2026, 10, 1),
+        period_end=date(2026, 10, 31),
+        confirmation_handback=True,
+        confirmation_timeout_s=5.0,
+    )
+    res = asyncio.run(api.run_async_fetch(_Provider(), host, req, stage_dir=tmp_path / "stage"))
+
+    assert len(page.wait_calls) == 1
+    _, manifest = api.load_manifest(res.manifest_path)
+    confs = manifest["observed"]["confirmations"]
+    assert [c["outcome"] for c in confs] == ["cleared", "timed_out"]
+    assert confs[1]["waited_s"] == 0.0
+def test_facts_contract_example_provider_and_missing_facts(tmp_path: Path):
+    """Manifest entries carry title, doc_type, scope, account_ref/product, and record facts_missing + warning."""
+    # 1. ArtifactSpec does not carry static placement
+    prov = ExampleBankProvider()
+    spec_dict = prov.spec.to_dict()
+    for a in spec_dict["artifacts"]:
+        assert "placement" not in a
+
+    # 2. Full example-bank fetch produces manifest entries with title, doc_type, scope, and account_ref
+    req = api.FetchRequest(
+        period_start=date(2026, 11, 1),
+        period_end=date(2026, 11, 30),
+        options={"account": "checking"},
+    )
+    res = asyncio.run(
+        api.run_async_fetch(
+            prov,
+            _FakeHost(_FakePage(tmp_path)),
+            req,
+            stage_dir=tmp_path / "stage_example",
+        )
+    )
+    assert res.status == "ok"
+    assert res.manifest_path is not None
+    manifest = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+    by_id = {e["artifact_id"]: e for e in manifest["artifacts"]}
+    assert set(by_id) == {"csv", "pdf"}
+    for aid, expected_doc_type in (("csv", "data_export"), ("pdf", "statement")):
+        entry = by_id[aid]
+        assert entry["doc_type"] == expected_doc_type
+        assert entry["scope"] == "one"
+        assert entry["account_ref"] == "checking"
+        assert entry["title"]
+        assert entry["title"] != entry["name"]
+        assert "facts_missing" not in entry
+    assert by_id["csv"]["currency"] == "USD"
+
+    # 3. Generic meta mappings: provider-supplied title, account_number -> account_ref, hub -> product
+    custom_spec = api.ProviderSpec(
+        id="sample-facts",
+        display_name="Sample Facts",
+        target=api.WebTarget(login_url="https://sample.invalid/login", allowed_hosts=("sample.invalid",)),
+        artifacts=(
+            api.ArtifactSpec(
+                id="notice",
+                description="Notice PDF",
+                category="advice",
+                format="pdf",
+            ),
+            api.ArtifactSpec(
+                id="summary",
+                description="Annual summary PDF",
+                category="tax",
+                format="pdf",
+            ),
+        ),
+    )
+    from statement_fetch._diagnostics import DiagnosticRecorder
+
+    rec = DiagnosticRecorder()
+    stage = api.Stage("sample-facts", tmp_path / "stage_custom", spec=custom_spec)
+    stage.attach_diagnostics(rec)
+
+    a_mapped = stage.add_bytes(
+        b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n",
+        artifact_id="notice",
+        kind="notice",
+        period="2026-11-15",
+        filename="sample-notice-1.pdf",
+        scope="one",
+        meta={"title": "Wire transfer confirmation", "account_number": "0011223344", "hub": "current"},
+    )
+    d_mapped = a_mapped.to_manifest_dict()
+    assert d_mapped["title"] == "Wire transfer confirmation"
+    assert d_mapped["doc_type"] == "advice"
+    assert d_mapped["scope"] == "one"
+    assert d_mapped["account_ref"] == "0011223344"
+    assert d_mapped["product"] == "current"
+    assert "facts_missing" not in d_mapped
+
+    # Account-scoped artifact does not require account_ref
+    a_acct = stage.add_bytes(
+        b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n",
+        artifact_id="summary",
+        kind="summary",
+        period="2026",
+        filename="sample-summary.pdf",
+        scope="account",
+    )
+    d_acct = a_acct.to_manifest_dict()
+    assert d_acct["doc_type"] == "tax"
+    assert d_acct["scope"] == "account"
+    assert "account_ref" not in d_acct
+    assert "facts_missing" not in d_acct
+
+    # 4. Missing account_ref/mask/product on a scope='one' artifact records facts_missing + diagnostic warning, still delivers
+    a_missing = stage.add_bytes(
+        b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n",
+        artifact_id="notice",
+        kind="notice",
+        period="2026-11-16",
+        filename="sample-notice-2.pdf",
+        scope="one",
+    )
+    d_missing = a_missing.to_manifest_dict()
+    assert a_missing.valid is True
+    assert d_missing["scope"] == "one"
+    assert d_missing["facts_missing"] == ["account_ref"]
+    assert "account_ref" not in d_missing
+
+    # A product (e.g. a portal hub) places a per-product document without an account number.
+    a_product = stage.add_bytes(
+        b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n",
+        artifact_id="notice",
+        kind="notice",
+        period="2026-11-17",
+        filename="sample-notice-3.pdf",
+        scope="one",
+        meta={"hub": "savings"},
+    )
+    d_product = a_product.to_manifest_dict()
+    assert d_product["product"] == "savings"
+    assert "facts_missing" not in d_product
+
+    payload = stage.to_manifest_payload(diagnostics=rec.to_dict(include_steps=False))
+    assert payload["status"] == "ok"
+    warnings = payload.get("diagnostics", {}).get("warnings") or []
+    assert any("account_ref" in w and "notice" in w for w in warnings), warnings
+    assert any(m["action"] == "facts_missing" for m in rec.to_dict(include_steps=True).get("milestones", []))
+
+
+def test_facts_doc_type_preserves_provider_meta_and_emits_category(tmp_path: Path):
+    """Top-level doc_type must not shadow meta['doc_type']; catalog category is emitted under 'category'."""
+    spec = api.ProviderSpec(
+        id="sample-doctype",
+        display_name="Sample DocType",
+        target=api.WebTarget(login_url="https://sample.invalid/login", allowed_hosts=("sample.invalid",)),
+        artifacts=(
+            api.ArtifactSpec(
+                id="estatement",
+                category="statement",
+                format="pdf",
+            ),
+        ),
+    )
+    stage = api.Stage("sample-doctype", tmp_path / "stage", spec=spec)
+    pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+
+    # Provider sets meta['doc_type']: top-level doc_type preserves it, category holds catalog category
+    a_card = stage.add_bytes(
+        pdf,
+        artifact_id="estatement",
+        kind="estatement",
+        period="2026-11",
+        filename="card-stmt.pdf",
+        meta={"doc_type": "statement-credit-card", "account_ref": "card-001"},
+    )
+    d_card = a_card.to_manifest_dict()
+    assert d_card["doc_type"] == "statement-credit-card"
+    assert d_card["category"] == "statement"
+
+    # Provider omits meta['doc_type']: top-level doc_type falls back to catalog category
+    a_plain = stage.add_bytes(
+        pdf,
+        artifact_id="estatement",
+        kind="estatement",
+        period="2026-11",
+        filename="plain-stmt.pdf",
+        meta={"account_ref": "acct-001"},
+    )
+    d_plain = a_plain.to_manifest_dict()
+    assert d_plain["doc_type"] == "statement"
+    assert d_plain["category"] == "statement"
+
+
+def test_facts_fallback_title_never_uses_description_and_uses_spec_title_or_category(tmp_path: Path):
+    """Fallback titles use ArtifactSpec.title or generic category label, never developer description."""
+    spec = api.ProviderSpec(
+        id="sample-titles",
+        display_name="Sample Titles",
+        target=api.WebTarget(login_url="https://sample.invalid/login", allowed_hosts=("sample.invalid",)),
+        artifacts=(
+            api.ArtifactSpec(
+                id="current-pdf",
+                description="Monthly PDF (operator note: requires manual 2FA click)",
+                category="statement",
+                format="pdf",
+            ),
+            api.ArtifactSpec(
+                id="custom-stmt",
+                title="Monthly statement",
+                description="Internal note (never surface in UI)",
+                category="statement",
+                format="pdf",
+            ),
+            api.ArtifactSpec(id="exp", description="Raw export (dev note)", category="data_export", format="csv"),
+            api.ArtifactSpec(id="tx", description="Tax form (dev note)", category="tax", format="pdf"),
+            api.ArtifactSpec(id="hld", description="Positions (dev note)", category="holdings", format="pdf"),
+            api.ArtifactSpec(id="adv", description="Notice (dev note)", category="advice", format="pdf"),
+            api.ArtifactSpec(id="oth", description="Misc (dev note)", category="other", format="pdf"),
+        ),
+    )
+    stage = api.Stage("sample-titles", tmp_path / "stage", spec=spec)
+    pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+
+    a_desc = stage.add_bytes(pdf, artifact_id="current-pdf", kind="current-pdf", period="2026-11", filename="c.pdf")
+    assert a_desc.title == "Statement (2026-11)"
+    assert "operator note" not in a_desc.title
+    assert "2FA" not in a_desc.title
+
+    a_titled = stage.add_bytes(pdf, artifact_id="custom-stmt", kind="custom-stmt", period="2026-11", filename="m.pdf")
+    assert a_titled.title == "Monthly statement (2026-11)"
+    assert "Internal note" not in a_titled.title
+
+    expected_by_id = {
+        "exp": "Transactions export (2026-11)",
+        "tx": "Tax document (2026-11)",
+        "hld": "Holdings (2026-11)",
+        "adv": "Advice (2026-11)",
+        "oth": "Document (2026-11)",
+    }
+    for idx, (aid, expected_title) in enumerate(expected_by_id.items()):
+        art = stage.add_bytes(
+            b"synthetic",
+            artifact_id=aid,
+            kind=aid,
+            period="2026-11",
+            filename=f"cat-{idx}.dat",
+            validator=lambda _: api.ValidationResult(valid=True),
+        )
+        assert art.title == expected_title
+        assert "dev note" not in art.title
+
+
+def test_facts_product_slug_normalization_and_invalid_leaves_missing(tmp_path: Path):
+    """meta['hub'] -> product is normalized to ^[a-z][a-z0-9-]{0,31}$; invalid values stay empty."""
+    spec = api.ProviderSpec(
+        id="sample-hub",
+        display_name="Sample Hub",
+        target=api.WebTarget(login_url="https://sample.invalid/login", allowed_hosts=("sample.invalid",)),
+        artifacts=(
+            api.ArtifactSpec(
+                id="invest-pdf",
+                category="statement",
+                format="pdf",
+            ),
+        ),
+    )
+    stage = api.Stage("sample-hub", tmp_path / "stage", spec=spec)
+    pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+
+    a_ok = stage.add_bytes(
+        pdf,
+        artifact_id="invest-pdf",
+        kind="invest-pdf",
+        period="2026-11",
+        filename="inv-1.pdf",
+        scope="one",
+        meta={"hub": "General Investment"},
+    )
+    d_ok = a_ok.to_manifest_dict()
+    assert d_ok["product"] == "general-investment"
+    assert "facts_missing" not in d_ok
+
+    a_under = stage.add_bytes(
+        pdf,
+        artifact_id="invest-pdf",
+        kind="invest-pdf",
+        period="2026-11",
+        filename="inv-2.pdf",
+        scope="one",
+        meta={"hub": "Savings_Account (UK)!"},
+    )
+    assert a_under.to_manifest_dict()["product"] == "savings-account-uk"
+
+    for idx, bad_hub in enumerate(("12345", "!!!", "a" * 33)):
+        a_bad = stage.add_bytes(
+            pdf,
+            artifact_id="invest-pdf",
+            kind="invest-pdf",
+            period="2026-11",
+            filename=f"inv-bad-{idx}.pdf",
+            scope="one",
+            meta={"hub": bad_hub},
+        )
+        d_bad = a_bad.to_manifest_dict()
+        assert "product" not in d_bad
+        assert d_bad["facts_missing"] == ["account_ref"]
+
+
+def test_facts_rename_artifact_recomputes_facts_and_clears_resolved_warning(tmp_path: Path):
+    """rename_artifact recomputes facts from updated meta without stale fallbacks and updates warnings."""
+    spec = api.ProviderSpec(
+        id="sample-rename",
+        display_name="Sample Rename",
+        target=api.WebTarget(login_url="https://sample.invalid/login", allowed_hosts=("sample.invalid",)),
+        artifacts=(
+            api.ArtifactSpec(
+                id="notice",
+                description="Notice PDF",
+                category="advice",
+                format="pdf",
+            ),
+        ),
+    )
+    stage = api.Stage("sample-rename", tmp_path / "stage", spec=spec)
+    pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+
+    a1 = stage.add_bytes(pdf, artifact_id="notice", kind="notice", period="2026-11", filename="n1.pdf", scope="one")
+    assert a1.facts_missing == ("account_ref",)
+    assert "facts_missing:notice:account_ref" in stage.warnings
+
+    # Resolving account_ref via rename_artifact clears facts_missing and removes the stage warning
+    r1 = stage.rename_artifact("n1.pdf", "n1-acct.pdf", meta_updates={"account_ref": "acct-42"})
+    assert r1 is not None
+    assert r1.account_ref == "acct-42"
+    assert r1.facts_missing == ()
+    assert "facts_missing" not in r1.to_manifest_dict()
+    assert "facts_missing:notice:account_ref" not in stage.warnings
+
+    # Clearing account_ref via rename_artifact must NOT keep stale account_ref and must re-record warning
+    r2 = stage.rename_artifact("n1-acct.pdf", "n1-cleared.pdf", meta_updates={"account_ref": ""})
+    assert r2 is not None
+    assert r2.account_ref == ""
+    assert "account_ref" not in r2.to_manifest_dict()
+    assert r2.facts_missing == ("account_ref",)
+    assert "facts_missing:notice:account_ref" in stage.warnings
+
+    # With two artifacts missing account_ref, resolving only one keeps the warning until both are resolved
+    stage.add_bytes(pdf, artifact_id="notice", kind="notice", period="2026-11", filename="n2.pdf", scope="one")
+    stage.rename_artifact("n1-cleared.pdf", "n1-fixed.pdf", meta_updates={"account_ref": "acct-42"})
+    assert "facts_missing:notice:account_ref" in stage.warnings
+    stage.rename_artifact("n2.pdf", "n2-fixed.pdf", meta_updates={"account_ref": "acct-43"})
+    assert "facts_missing:notice:account_ref" not in stage.warnings
+
+
+def test_facts_runtime_scope_preserves_account_ref_and_mask(tmp_path: Path):
+    """Per-file runtime facts: account_ref is always preserved regardless of scope, mask satisfies scope='one', multi clears currency."""
+    spec = api.ProviderSpec(
+        id="sample-runtime-facts",
+        display_name="Sample Runtime Facts",
+        target=api.WebTarget(login_url="https://sample.invalid/login", allowed_hosts=("sample.invalid",)),
+        artifacts=(
+            api.ArtifactSpec(id="stmt", category="statement", format="pdf"),
+            api.ArtifactSpec(id="notice", category="advice", format="pdf"),
+        ),
+    )
+    assert not hasattr(spec.artifacts[0], "placement")
+    assert "placement" not in spec.to_dict()["artifacts"][0]
+
+    stage = api.Stage("sample-runtime-facts", tmp_path / "stage", spec=spec)
+    pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+
+    # 1. scope="account" MUST still preserve account_ref and mask when present in meta
+    a_acct = stage.add_bytes(
+        pdf,
+        artifact_id="stmt",
+        kind="stmt",
+        period="2026-11",
+        filename="acct.pdf",
+        currency="eur",
+        meta={"scope": "account", "account_number": "000100200300", "mask": "123456"},
+    )
+    d_acct = a_acct.to_manifest_dict()
+    assert d_acct["scope"] == "account"
+    assert d_acct["account_ref"] == "000100200300"
+    assert d_acct["mask"] == "123456"
+    assert d_acct["currency"] == "EUR"
+    assert "facts_missing" not in d_acct
+
+    # 2. scope="multi" preserves a single ISO-4217 currency (e.g. same-currency multi-pocket) and strips "ALL"
+    a_multi = stage.add_bytes(
+        pdf,
+        artifact_id="stmt",
+        kind="stmt",
+        period="2026-11",
+        filename="multi.pdf",
+        currency="ALL",
+        meta={"scope": "multi", "product": "current"},
+    )
+    d_multi = a_multi.to_manifest_dict()
+    assert d_multi["scope"] == "multi"
+    assert "currency" not in d_multi
+    assert a_multi.currency == ""
+    assert d_multi["product"] == "current"
+    assert "facts_missing" not in d_multi
+
+    a_multi_ccy = stage.add_bytes(
+        pdf,
+        artifact_id="stmt",
+        kind="stmt",
+        period="2026-11",
+        filename="multi-gbp.pdf",
+        currency="gbp",
+        meta={"scope": "multi", "product": "savings"},
+    )
+    d_multi_ccy = a_multi_ccy.to_manifest_dict()
+    assert d_multi_ccy["scope"] == "multi"
+    assert d_multi_ccy["currency"] == "GBP"
+    assert "facts_missing" not in d_multi_ccy
+
+    # 3. scope="one" with mask satisfies identification (no facts_missing)
+    a_mask = stage.add_bytes(
+        pdf,
+        artifact_id="notice",
+        kind="notice",
+        period="2026-11",
+        filename="mask.pdf",
+        meta={"scope": "one", "mask": "123456"},
+    )
+    d_mask = a_mask.to_manifest_dict()
+    assert d_mask["scope"] == "one"
+    assert d_mask["mask"] == "123456"
+    assert "facts_missing" not in d_mask
+
+    # 4. scope="one" missing account_ref, mask, and product flags facts_missing; rename with mask clears it
+    a_one_missing = stage.add_bytes(
+        pdf,
+        artifact_id="notice",
+        kind="notice",
+        period="2026-11",
+        filename="missing.pdf",
+        meta={"scope": "one"},
+    )
+    assert a_one_missing.facts_missing == ("account_ref",)
+    assert "facts_missing:notice:account_ref" in stage.warnings
+
+    r_fixed = stage.rename_artifact("missing.pdf", "fixed.pdf", meta_updates={"mask": "654321"})
+    assert r_fixed is not None
+    assert r_fixed.mask == "654321"
+    assert r_fixed.facts_missing == ()
+    assert "facts_missing:notice:account_ref" not in stage.warnings

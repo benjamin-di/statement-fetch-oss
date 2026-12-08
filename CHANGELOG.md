@@ -2,6 +2,34 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.21.1] - 2026-12-08
+
+_Catch-up release syncing the public package with core changes from 2.4.2 through 2.21.0._
+
+### Added
+- `ArtifactSpec` metadata fields (`category`, `format`, `gate`, `title`) with validation and `VALID_ARTIFACT_CATEGORIES` / `VALID_ARTIFACT_GATES` exports, plus `ProviderSpec.runner` (also included in `statement-fetch providers --json` and `ProviderSpec.to_dict()`).
+- Opt-in mid-run confirmation hand-back contract: `ConfirmationWaiter`, `ConfirmationOutcome`, `ConfirmationInputBlockedError`, `DEFAULT_LOGIN_TIMEOUT_S`, `FetchRequest.confirmation_handback` / `confirmation_timeout_s` / `include_gated_history`, `Stage.wait_for_confirmation()` / `record_confirmation()`, and input blocking on `NativePage` while a hand-back is active.
+- `DownloadRefusedError` (subclass of `DownloadTimeoutError` with `reason`) and `LoginRequiredError` (`FetchResult.status="login_required"`).
+- Per-file runtime manifest facts on `Artifact` (`title`, `doc_type`, `category`, `scope`, `account_ref`, `mask`, `product`, `facts_missing`), optional redacted `observed` portal inventory (`Stage.observe_*`, forwarded by `AccountsLibrarySink`), per-account coverage attribution (`account_ref`/`account_refs`) and `verified_intervals` on `Stage.record_coverage()`, `Stage.warnings`, and `Stage.add_timing()`.
+- Dev/debug CLI and runner flags `--no-logoff` and `--fail-if-logged-out`, `--host-opt reuse_tab=true` on `chrome-attach` (`CdpChromeHost`), and `NativePage` redacted `network-errors.json` flight-recorder output in `--debug-dir`.
+- Richer failure diagnostics: separate `milestones` and vocabulary-redacted `ui_probes` rings, plus expanded host-local `--debug-dir` `diagnostics.json` (`"scope": "local"`, up to 256 KiB) while keeping the uploaded payload capped at 4 KiB.
+
+### Fixed
+- Preserved failure `last_stage` instead of overwriting it during `logoff`/`validating`, captured failure snapshots on non-ok runs that end without an exception, and enforced UTF-8 byte caps for multi-byte content in `DiagnosticRecorder.to_dict()`.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v2.4.0` and `v2.4.1`; callers and plugins must stop using newly added opt-in fields or CLI flags first.
+
+## [2.4.1] - 2026-12-06
+
+### Fixed
+- Version parity release aligned with the `statement-fetch-login` sidecar image fix (`pypdf` dependency).
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `v2.4.0`.
+
 ## [2.4.0] - 2026-12-06
 
 ### Added

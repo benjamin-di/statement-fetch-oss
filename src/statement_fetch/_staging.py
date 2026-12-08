@@ -5,23 +5,38 @@ import errno
 import hashlib
 import importlib.metadata
 import json
+import logging
+import math
 import os
 import re
 import secrets
 import tempfile
-from collections.abc import Iterable, Mapping
-from datetime import date, datetime, timezone
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Literal
+from typing import Any, BinaryIO, Literal, NamedTuple, Protocol
 
 from ._contracts import (
     API_VERSION,
     MANIFEST_SCHEMA_VERSION,
     Artifact,
+    ConfirmationOutcome,
     ProviderSpec,
     ValidationResult,
     ValidatorFn,
 )
+
+
+class _ConfirmationHandler(Protocol):
+    async def __call__(
+        self,
+        artifact_id: str,
+        reason: str,
+        check_cleared: Callable[[], Awaitable[bool]],
+        *,
+        timeout_s: float | None = None,
+        key: str = "",
+    ) -> ConfirmationOutcome: ...
 
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,180}$")
 _RESERVED_STAGE_NAMES = frozenset({"manifest.json"})
@@ -35,6 +50,127 @@ _EXHAUSTED_SKIP_PREFIXES = (
 _CANONICAL_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _CANONICAL_MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
 _CANONICAL_QUARTER_RE = re.compile(r"^(\d{4})-Q([1-4])$")
+_PRODUCT_SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+_ISO_4217_RE = re.compile(r"^[A-Z]{3}$")
+_MASK_RE = re.compile(r"^\d{4,6}$")
+_CATEGORY_FALLBACK_TITLES: dict[str, str] = {
+    "statement": "Statement",
+    "data_export": "Transactions export",
+    "tax": "Tax document",
+    "holdings": "Holdings",
+    "advice": "Advice",
+    "other": "Document",
+}
+_log = logging.getLogger("statement-fetch.staging")
+
+
+class _ArtifactFacts(NamedTuple):
+    title: str
+    doc_type: str
+    category: str
+    scope: Literal["", "account", "multi", "one"]
+    account_ref: str
+    mask: str
+    product: str
+    currency: str
+    facts_missing: tuple[str, ...]
+
+
+def _normalize_scope(raw: str) -> Literal["", "account", "multi", "one"]:
+    val = str(raw or "").strip().lower()
+    if val == "account":
+        return "account"
+    if val == "multi":
+        return "multi"
+    if val == "one":
+        return "one"
+    return ""
+
+
+def _normalize_mask(raw: str) -> str:
+    """Normalize an optional last-4/6 account or card suffix to digits-only, or '' if invalid."""
+    text = str(raw or "").strip()
+    if _MASK_RE.fullmatch(text):
+        return text
+    return ""
+
+
+def _normalize_currency(raw: str) -> str:
+    """Normalize currency to uppercase ISO-4217, returning '' for 'ALL' or invalid tokens."""
+    code = str(raw or "").strip().upper()
+    if not code or code == "ALL" or not _ISO_4217_RE.fullmatch(code):
+        return ""
+    return code
+
+
+def _normalize_product_slug(raw: str) -> str:
+    """Normalize a product/hub value to a slug matching `^[a-z][a-z0-9-]{0,31}$`, or '' if invalid."""
+    text = str(raw or "").strip().lower()
+    if not text:
+        return ""
+    text = re.sub(r"[\s_]+", "-", text)
+    text = re.sub(r"[^a-z0-9-]+", "", text)
+    text = re.sub(r"-{2,}", "-", text).strip("-")
+    if not _PRODUCT_SLUG_RE.fullmatch(text):
+        return ""
+    return text
+
+
+def _resolve_artifact_facts(
+    *,
+    art_spec: Any,
+    period: str,
+    meta: Mapping[str, str],
+    scope: str = "",
+    currency: str = "",
+) -> _ArtifactFacts:
+    """Derive per-file runtime manifest facts (`title`, `doc_type`, `category`, `scope`, `account_ref`, `mask`, `product`, `currency`, `facts_missing`)."""
+    category = str(getattr(art_spec, "category", "") or "").strip() if art_spec is not None else ""
+    meta_doc_type = str(meta.get("doc_type") or "").strip()
+    doc_type = meta_doc_type or category
+    eff_scope = _normalize_scope(scope or str(meta.get("scope") or ""))
+    eff_currency = _normalize_currency(currency or str(meta.get("currency") or ""))
+    raw_title = str(meta.get("title") or "").strip()
+    if raw_title:
+        title = raw_title
+    else:
+        spec_title = str(getattr(art_spec, "title", "") or "").strip() if art_spec is not None else ""
+        base_title = spec_title or (_CATEGORY_FALLBACK_TITLES.get(category, "Document") if art_spec is not None else "")
+        readable_period = str(period or "").strip().replace("_to_", " to ")
+        if base_title and readable_period:
+            title = f"{base_title} ({readable_period})"
+        else:
+            title = base_title
+    account_ref = ""
+    for ref_key in ("account_ref", "account_number", "iban", "feed_account", "account"):
+        val = str(meta.get(ref_key) or "").strip()
+        if val:
+            account_ref = val
+            break
+    mask = _normalize_mask(str(meta.get("mask") or ""))
+    product = ""
+    for prod_key in ("product", "hub"):
+        norm = _normalize_product_slug(str(meta.get(prod_key) or ""))
+        if norm:
+            product = norm
+            break
+    missing: list[str] = []
+    if art_spec is not None:
+        if not title:
+            missing.append("title")
+        if eff_scope == "one" and not account_ref and not mask and not product:
+            missing.append("account_ref")
+    return _ArtifactFacts(
+        title=title,
+        doc_type=doc_type,
+        category=category,
+        scope=eff_scope,
+        account_ref=account_ref,
+        mask=mask,
+        product=product,
+        currency=eff_currency,
+        facts_missing=tuple(missing),
+    )
 
 
 def _check_authoritative_period(period: str, val: ValidationResult) -> str:
@@ -161,6 +297,168 @@ def sanitize_filename(name: str) -> str:
     return candidate
 
 
+_OBS_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+_OBS_MASKED_REF_RE = re.compile(r"^\*{2,8}\d{4}$")
+_OBS_SHORT_MASK_RE = re.compile(r"^\d{4,6}$")
+_OBS_ACCOUNT_LIKE_RE = re.compile(r"^(?:[A-Za-z]{2}\d[\d\s\-]*|\d[\d\s\-/]*)$")
+_OBS_CCY_LIST_RE = re.compile(r"^[a-z]{3}(?:-[a-z]{3}){0,5}$")
+_OBS_PLACEHOLDER_REFS: frozenset[str] = frozenset(
+    {"investor", "brokerage", "all", "default", "primary", "personal"}
+)
+_OBS_OWNER_HINTS: frozenset[str] = frozenset(
+    {"self", "joint", "primary", "secondary", "company", "other"}
+)
+_OBS_ACCOUNT_KINDS: frozenset[str] = frozenset(
+    {
+        "account",
+        "current",
+        "savings",
+        "card",
+        "credit",
+        "loan",
+        "mortgage",
+        "term_deposit",
+        "depot",
+        "investment",
+        "brokerage",
+        "portfolio",
+        "fund",
+        "master",
+        "postbox",
+        "personal",
+        "crypto",
+        "commodities",
+        "stocks",
+        "other",
+    }
+)
+_OBS_ACCOUNT_KIND_ALIASES: dict[str, str] = {
+    "current_account": "current",
+    "checking": "current",
+    "savings_account": "savings",
+    "credit_card": "card",
+    "credit-card": "card",
+    "card-movements": "card",
+    "term-deposit": "term_deposit",
+    "invest": "investment",
+    "general_investment": "investment",
+    "extracto": "current",
+    "aviso": "account",
+}
+_OBS_UNRECOGNIZED_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "other",
+        "unknown",
+        "notice",
+        "advice",
+        "tax",
+        "statement",
+        "holdings",
+        "card",
+        "loan",
+        "deposit",
+        "investment",
+        "postbox_other",
+    }
+)
+
+
+def _redact_account_ref(raw: str) -> str:
+    """Redact an account ref for ``observed`` so full numbers, balances, or names never leak."""
+    clean = str(raw or "").strip()
+    if not clean:
+        return ""
+    low = clean.lower()
+    if low in _OBS_PLACEHOLDER_REFS:
+        return low
+    if _OBS_CCY_LIST_RE.fullmatch(clean):
+        return clean
+    if _OBS_MASKED_REF_RE.fullmatch(clean) or _OBS_SHORT_MASK_RE.fullmatch(clean):
+        return clean
+    if _OBS_ACCOUNT_LIKE_RE.fullmatch(clean):
+        digits = re.sub(r"\D+", "", clean)
+        if len(digits) >= 7:
+            return f"****{digits[-4:]}"
+        if len(digits) >= 4:
+            return digits
+    return ""
+
+
+def _opaque_item_key(raw: str) -> str:
+    """Return a deterministic opaque hash key for an observed portal item (never raw titles/URLs)."""
+    clean = str(raw or "").strip()
+    if not clean:
+        return ""
+    return "k:" + hashlib.sha256(clean.encode("utf-8")).hexdigest()[:16]
+
+
+def _normalize_account_kind(raw: str) -> str:
+    """Map an account kind to a closed non-identifying vocabulary (fallback ``'account'``)."""
+    clean = re.sub(r"[^a-z0-9_-]+", "_", str(raw or "").strip().lower()).strip("_-")
+    if not clean:
+        return ""
+    mapped = _OBS_ACCOUNT_KIND_ALIASES.get(clean, clean)
+    if mapped in _OBS_ACCOUNT_KINDS:
+        return mapped
+    return "account"
+
+
+def _normalize_unrecognized_category(raw: str) -> str:
+    """Map an unrecognized category to a closed vocabulary or deterministic opaque hash."""
+    clean = str(raw or "").strip().lower()
+    if not clean:
+        return "other"
+    if clean in _OBS_UNRECOGNIZED_CATEGORIES:
+        return clean
+    return "cat:" + hashlib.sha256(clean.encode("utf-8")).hexdigest()[:12]
+
+
+def _normalize_owner_hint(raw: str) -> str:
+    clean = str(raw or "").strip().lower()
+    return clean if clean in _OBS_OWNER_HINTS else ""
+
+
+def _normalize_obs_currency(raw: str) -> str:
+    clean = str(raw or "").strip().upper()
+    if clean == "ALL":
+        return ""
+    return clean if _OBS_CURRENCY_RE.fullmatch(clean) else ""
+
+
+def _normalize_obs_period(raw: str) -> str:
+    clean = str(raw or "").strip()
+    if not clean:
+        return ""
+    if ".." in clean:
+        parts = clean.split("..")
+        if len(parts) != 2:
+            return ""
+        try:
+            s_dt = date.fromisoformat(parts[0])
+            e_dt = date.fromisoformat(parts[1])
+        except ValueError:
+            return ""
+        if not (1900 <= s_dt.year <= 2099 and 1900 <= e_dt.year <= 2099 and s_dt <= e_dt):
+            return ""
+        return f"{s_dt.isoformat()}..{e_dt.isoformat()}"
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", clean):
+        try:
+            dt = date.fromisoformat(clean)
+        except ValueError:
+            return ""
+        return dt.isoformat() if 1900 <= dt.year <= 2099 else ""
+    if re.fullmatch(r"\d{4}-\d{2}", clean):
+        yr, mo = int(clean[:4]), int(clean[5:7])
+        return clean if (1900 <= yr <= 2099 and 1 <= mo <= 12) else ""
+    if re.fullmatch(r"\d{4}-Q[1-4]", clean):
+        yr = int(clean[:4])
+        return clean if 1900 <= yr <= 2099 else ""
+    if re.fullmatch(r"\d{4}", clean):
+        yr = int(clean)
+        return clean if 1900 <= yr <= 2099 else ""
+    return ""
+
+
 class Stage:
     """Isolated per-run staging directory producing a portable, atomic `manifest.json`."""
 
@@ -198,15 +496,237 @@ class Stage:
         self._unexhausted_skips: dict[str, str] = {}
         self._status: Literal["ok", "empty", "partial", "error"] | None = None
         self._diagnostics: Any = None
+        self._timings_s: dict[str, float] = {}
+        self._confirmations: list[dict[str, Any]] = []
+        self._confirmation_handler: _ConfirmationHandler | None = None
+        self._warnings: list[str] = []
+        self._observed_accounts: dict[tuple[str, str, str], dict[str, str]] = {}
+        self._observed_items: dict[str, list[dict[str, str]]] = {}
+        self._observed_item_keys: dict[str, set[tuple[str, str, str]]] = {}
+        self._observed_artifact_complete: dict[str, bool] = {}
+        self._observed_unrecognized: dict[str, int] = {}
+        self._observed_complete: bool = True
+        self._has_inventory_observed: bool = False
+
+    @property
+    def warnings(self) -> tuple[str, ...]:
+        return tuple(self._warnings)
+
+    def _record_missing_facts(self, artifact_id: str, facts_missing: tuple[str, ...]) -> None:
+        if not facts_missing:
+            return
+        joined = ",".join(facts_missing)
+        warning = f"facts_missing:{artifact_id}:{joined}"
+        if warning not in self._warnings:
+            self._warnings.append(warning)
+        self.note("facts_missing", f"{artifact_id}: {joined}")
+        _log.warning("Staged %s/%s missing facts: %s", self.provider_id, artifact_id, joined)
+
+    def _sync_missing_facts_warnings(
+        self,
+        artifact_id: str,
+        old_missing: tuple[str, ...],
+        new_missing: tuple[str, ...],
+    ) -> None:
+        if old_missing and old_missing != new_missing:
+            old_warning = f"facts_missing:{artifact_id}:{','.join(old_missing)}"
+            still_present = any(
+                a.artifact_id == artifact_id and a.facts_missing == old_missing
+                for a in self._artifacts
+            )
+            if not still_present and old_warning in self._warnings:
+                self._warnings.remove(old_warning)
+        if new_missing and new_missing != old_missing:
+            self._record_missing_facts(artifact_id, new_missing)
+
+    def add_timing(self, key: str, seconds: float) -> None:
+        """Accumulate a finite non-negative provider timing metric (e.g. `dl.<artifact_id>`)."""
+        clean = str(key or "").strip()
+        if not clean:
+            return
+        try:
+            val = float(seconds)
+        except (TypeError, ValueError):
+            return
+        if not (val >= 0.0 and val < float("inf")):
+            return
+        self._timings_s[clean] = round(self._timings_s.get(clean, 0.0) + val, 3)
+
+    @property
+    def timings_s(self) -> dict[str, float]:
+        return dict(self._timings_s)
 
     def attach_diagnostics(self, recorder: Any) -> None:
         """Attach an optional `DiagnosticRecorder` to capture provider `stage.note(...)` milestones."""
         self._diagnostics = recorder
 
+    def attach_confirmation_handler(self, handler: _ConfirmationHandler | None) -> None:
+        """Attach the runner-managed mid-run confirmation hand-back handler."""
+        self._confirmation_handler = handler
+
+    @property
+    def confirmations(self) -> tuple[dict[str, Any], ...]:
+        return tuple(dict(c) for c in self._confirmations)
+
+    def observe_account(
+        self,
+        ref: str,
+        *,
+        kind: str = "",
+        currency: str = "",
+        owner_hint: str = "",
+    ) -> None:
+        """Record a privacy-safe portal account/hub seen during this run for ``observed.accounts``."""
+        redacted_ref = _redact_account_ref(ref)
+        norm_kind = _normalize_account_kind(kind)
+        norm_ccy = _normalize_obs_currency(currency)
+        norm_owner = _normalize_owner_hint(owner_hint)
+        if not redacted_ref and not norm_kind:
+            return
+        dedupe_key = (redacted_ref, norm_kind, norm_ccy)
+        entry = self._observed_accounts.get(dedupe_key)
+        if entry is None:
+            entry = {}
+            if redacted_ref:
+                entry["ref"] = redacted_ref
+            if norm_kind:
+                entry["kind"] = norm_kind
+            if norm_ccy:
+                entry["currency"] = norm_ccy
+            if norm_owner:
+                entry["owner_hint"] = norm_owner
+            self._observed_accounts[dedupe_key] = entry
+        elif norm_owner and not entry.get("owner_hint"):
+            entry["owner_hint"] = norm_owner
+        self._has_inventory_observed = True
+
+    def observe_item(
+        self,
+        artifact_id: str,
+        *,
+        key: str,
+        period: str = "",
+        account_ref: str = "",
+    ) -> None:
+        """Record a listed portal document/period for ``observed.artifacts[artifact_id].items``."""
+        clean_art = str(artifact_id or "").strip()
+        if not clean_art:
+            return
+        if self.spec is not None and clean_art not in self.spec.artifact_map():
+            raise ValueError(f"Undeclared artifact_id {clean_art!r} for provider {self.spec.id!r}")
+        opaque_key = _opaque_item_key(key)
+        norm_period = _normalize_obs_period(period)
+        redacted_ref = _redact_account_ref(account_ref)
+        if not opaque_key and not norm_period:
+            return
+        seen = self._observed_item_keys.setdefault(clean_art, set())
+        dedupe = (opaque_key, norm_period, redacted_ref)
+        if dedupe in seen:
+            return
+        seen.add(dedupe)
+        item: dict[str, str] = {}
+        if opaque_key:
+            item["key"] = opaque_key
+        if norm_period:
+            item["period"] = norm_period
+        if redacted_ref:
+            item["account_ref"] = redacted_ref
+        self._observed_items.setdefault(clean_art, []).append(item)
+        self._observed_artifact_complete.setdefault(clean_art, True)
+        self._has_inventory_observed = True
+
+    def observe_artifact_complete(self, artifact_id: str, complete: bool) -> None:
+        """Record whether the portal scan for ``artifact_id`` completed without truncation."""
+        clean_art = str(artifact_id or "").strip()
+        if not clean_art:
+            return
+        if self.spec is not None and clean_art not in self.spec.artifact_map():
+            raise ValueError(f"Undeclared artifact_id {clean_art!r} for provider {self.spec.id!r}")
+        prev = self._observed_artifact_complete.get(clean_art, True)
+        self._observed_artifact_complete[clean_art] = prev and bool(complete)
+        if not complete:
+            self._observed_complete = False
+        self._has_inventory_observed = True
+
+    def observe_unrecognized(self, category: str, count: int = 1) -> None:
+        """Record counts of unrecognized portal items under a redacted category slug."""
+        try:
+            n = int(count)
+        except (TypeError, ValueError):
+            return
+        if n <= 0:
+            return
+        cat = _normalize_unrecognized_category(category)
+        self._observed_unrecognized[cat] = self._observed_unrecognized.get(cat, 0) + n
+        self._has_inventory_observed = True
+
+    def mark_observed_incomplete(self) -> None:
+        """Mark the run's observed portal inventory as incomplete (truncated/errored/budget-stopped)."""
+        self._observed_complete = False
+        self._has_inventory_observed = True
+
+    def record_confirmation(
+        self,
+        artifact_id: str,
+        reason: str,
+        outcome: ConfirmationOutcome,
+        waited_s: float = 0.0,
+    ) -> None:
+        """Record a mid-run confirmation hand-back observation for ``observed.confirmations``."""
+        if self.spec is not None and artifact_id not in self.spec.artifact_map():
+            raise ValueError(f"Undeclared artifact_id {artifact_id!r} for provider {self.spec.id!r}")
+        if outcome not in ("cleared", "timed_out", "unsupported", "not_requested"):
+            raise ValueError(f"Invalid confirmation outcome: {outcome!r}")
+        try:
+            val = float(waited_s)
+        except (TypeError, ValueError):
+            val = 0.0
+        if not math.isfinite(val) or val < 0.0:
+            val = 0.0
+        self._confirmations.append({
+            "artifact": str(artifact_id),
+            "reason": str(reason),
+            "outcome": outcome,
+            "waited_s": round(val, 3),
+        })
+
+    async def wait_for_confirmation(
+        self,
+        artifact_id: str,
+        reason: str,
+        check_cleared: Callable[[], Awaitable[bool]],
+        *,
+        timeout_s: float | None = None,
+        key: str = "",
+    ) -> ConfirmationOutcome:
+        """Request a mid-run human confirmation hand-back when opted in and supported by the session.
+
+        Returns ``"not_requested"`` when the caller did not opt in to confirmation
+        hand-back, ``"unsupported"`` when no handler/waiter or window reopen is
+        available, ``"cleared"`` when the prompt clears, or ``"timed_out"`` when
+        the shared budget expires or a previously cleared prompt reappears.
+        """
+        if self.spec is not None and artifact_id not in self.spec.artifact_map():
+            raise ValueError(f"Undeclared artifact_id {artifact_id!r} for provider {self.spec.id!r}")
+        if self._confirmation_handler is None:
+            self.record_confirmation(artifact_id, reason, "unsupported", 0.0)
+            return "unsupported"
+        return await self._confirmation_handler(
+            artifact_id,
+            reason,
+            check_cleared,
+            timeout_s=timeout_s,
+            key=key,
+        )
+
     def note(self, step: str, detail: str = "") -> None:
         """Record an optional redacted diagnostic milestone when a recorder is attached."""
         rec = self._diagnostics
-        if rec is not None and hasattr(rec, "record"):
+        if rec is None:
+            return
+        if hasattr(rec, "record_milestone"):
+            rec.record_milestone(step, detail=detail)
+        elif hasattr(rec, "record"):
             rec.record(step, detail=detail)
 
     def add_existing_keys(self, keys: Iterable[str]) -> None:
@@ -263,11 +783,14 @@ class Stage:
         period: str,
         filename: str | None = None,
         currency: str = "",
+        scope: Literal["", "account", "multi", "one"] = "",
         meta: Mapping[str, str] | None = None,
         validator: ValidatorFn | None = None,
         move: bool = True,
         content_addressed: bool | None = None,
     ) -> Artifact:
+        if scope and scope not in ("account", "multi", "one"):
+            raise ValueError(f"Invalid artifact scope {scope!r}; expected '', 'account', 'multi', or 'one'")
         raw_src = Path(src)
         if raw_src.is_symlink():
             raise ValueError(f"Refusing to stage symlink source: {src}")
@@ -289,6 +812,7 @@ class Stage:
                     kind=kind,
                     period=period,
                     currency=currency,
+                    scope=scope,
                     meta=meta,
                     validator=validator,
                     content_addressed=content_addressed,
@@ -302,14 +826,16 @@ class Stage:
 
         eff_validator = validator
         eff_content_addressed: bool | None = content_addressed
+        art_spec = None
         if self.spec is not None:
             amap = self.spec.artifact_map()
             if artifact_id not in amap:
                 raise ValueError(f"Undeclared artifact_id {artifact_id!r} for provider {self.spec.id!r}")
+            art_spec = amap[artifact_id]
             if eff_content_addressed is None:
-                eff_content_addressed = amap[artifact_id].content_addressed
+                eff_content_addressed = art_spec.content_addressed
             if eff_validator is None:
-                eff_validator = amap[artifact_id].validator
+                eff_validator = art_spec.validator
 
         # Single-pass atomic copy + SHA-256 into an exclusive 0o600 temp file preserving extension before validation.
         tmp = self.root / f".part-{os.getpid()}-{secrets.token_hex(6)}-{safe_name}"
@@ -346,6 +872,14 @@ class Stage:
         if move and src_path != dest:
             src_path.unlink(missing_ok=True)
 
+        clean_meta = {str(k): str(v) for k, v in (meta or {}).items() if str(v)}
+        facts = _resolve_artifact_facts(
+            art_spec=art_spec,
+            period=period,
+            meta=clean_meta,
+            scope=scope,
+            currency=currency or val.currency or clean_meta.get("currency", ""),
+        )
         art = Artifact(
             artifact_id=artifact_id,
             path=dest,
@@ -355,16 +889,25 @@ class Stage:
             provider=self.provider_id,
             kind=kind,
             period=period,
-            currency=currency or val.currency,
+            currency=facts.currency,
             valid=val.valid,
             error=val.error,
             observed_start=val.date_from,
             observed_end=val.date_to,
-            meta={str(k): str(v) for k, v in (meta or {}).items() if str(v)},
+            meta=clean_meta,
             content_addressed=eff_content_addressed,
             rows=val.rows if val.rows is not None else None,
+            title=facts.title,
+            doc_type=facts.doc_type,
+            category=facts.category,
+            scope=facts.scope,
+            account_ref=facts.account_ref,
+            mask=facts.mask,
+            product=facts.product,
+            facts_missing=facts.facts_missing,
         )
         self._artifacts.append(art)
+        self._record_missing_facts(artifact_id, facts.facts_missing)
         if not val.valid:
             self._errored_artifacts.add(artifact_id)
             self._errors.append(f"{safe_name}: {val.error or 'validation failed'}")
@@ -378,11 +921,14 @@ class Stage:
         kind: str,
         period: str,
         currency: str = "",
+        scope: Literal["", "account", "multi", "one"] = "",
         meta: Mapping[str, str] | None = None,
         validator: ValidatorFn | None = None,
         content_addressed: bool | None = None,
     ) -> Artifact | None:
         """Validate and register an already-staged file in `stage.root` (for `--skip-existing` reruns)."""
+        if scope and scope not in ("account", "multi", "one"):
+            raise ValueError(f"Invalid artifact scope {scope!r}; expected '', 'account', 'multi', or 'one'")
         safe_name = sanitize_filename(filename)
         if self.spec is not None and artifact_id not in self.spec.artifact_map():
             raise ValueError(f"Undeclared artifact_id {artifact_id!r} for provider {self.spec.id!r}")
@@ -402,14 +948,16 @@ class Stage:
             return None
         eff_validator = validator
         eff_content_addressed: bool | None = content_addressed
+        art_spec = None
         if self.spec is not None:
             amap = self.spec.artifact_map()
             if artifact_id not in amap:
                 raise ValueError(f"Undeclared artifact_id {artifact_id!r} for provider {self.spec.id!r}")
+            art_spec = amap[artifact_id]
             if eff_content_addressed is None:
-                eff_content_addressed = amap[artifact_id].content_addressed
+                eff_content_addressed = art_spec.content_addressed
             if eff_validator is None:
-                eff_validator = amap[artifact_id].validator
+                eff_validator = art_spec.validator
         size_bytes = dest.stat().st_size
         val = eff_validator(dest) if eff_validator is not None else ValidationResult(valid=size_bytes > 0)
         period_err = _check_authoritative_period(period, val)
@@ -417,6 +965,14 @@ class Stage:
             # Remove the invalid prior staged file so the provider can re-download and re-stage cleanly.
             dest.unlink(missing_ok=True)
             return None
+        clean_meta = {str(k): str(v) for k, v in (meta or {}).items() if str(v)}
+        facts = _resolve_artifact_facts(
+            art_spec=art_spec,
+            period=period,
+            meta=clean_meta,
+            scope=scope,
+            currency=currency or val.currency or clean_meta.get("currency", ""),
+        )
         art = Artifact(
             artifact_id=artifact_id,
             path=dest,
@@ -426,15 +982,24 @@ class Stage:
             provider=self.provider_id,
             kind=kind,
             period=period,
-            currency=currency or val.currency,
+            currency=facts.currency,
             valid=True,
             observed_start=val.date_from,
             observed_end=val.date_to,
-            meta={str(k): str(v) for k, v in (meta or {}).items() if str(v)},
+            meta=clean_meta,
             content_addressed=eff_content_addressed,
             rows=val.rows if val.rows is not None else None,
+            title=facts.title,
+            doc_type=facts.doc_type,
+            category=facts.category,
+            scope=facts.scope,
+            account_ref=facts.account_ref,
+            mask=facts.mask,
+            product=facts.product,
+            facts_missing=facts.facts_missing,
         )
         self._artifacts.append(art)
+        self._record_missing_facts(artifact_id, facts.facts_missing)
         return art
 
     def add_bytes(
@@ -446,6 +1011,7 @@ class Stage:
         period: str,
         filename: str,
         currency: str = "",
+        scope: Literal["", "account", "multi", "one"] = "",
         meta: Mapping[str, str] | None = None,
         validator: ValidatorFn | None = None,
     ) -> Artifact:
@@ -462,6 +1028,7 @@ class Stage:
                 period=period,
                 filename=safe_name,
                 currency=currency,
+                scope=scope,
                 meta=meta,
                 validator=validator,
                 move=True,
@@ -498,6 +1065,34 @@ class Stage:
                         merged_meta[str(k)] = str(v)
                     else:
                         merged_meta.pop(str(k), None)
+            art_spec = self.spec.artifact_map().get(art.artifact_id) if self.spec is not None else None
+            scope_updated = bool(meta_updates and "scope" in meta_updates)
+            currency_updated = bool(meta_updates and "currency" in meta_updates)
+            eff_input_scope = str(merged_meta.get("scope") or "") if scope_updated else (str(merged_meta.get("scope") or "") or art.scope)
+            eff_input_currency = str(merged_meta.get("currency") or "") if currency_updated else (art.currency or str(merged_meta.get("currency") or ""))
+            facts = _resolve_artifact_facts(
+                art_spec=art_spec,
+                period=art.period,
+                meta=merged_meta,
+                scope=eff_input_scope,
+                currency=eff_input_currency,
+            )
+            if art_spec is not None:
+                eff_title = facts.title
+                eff_doc_type = facts.doc_type
+                eff_category = facts.category
+                eff_scope = facts.scope
+                eff_account_ref = facts.account_ref
+                eff_mask = facts.mask
+                eff_product = facts.product
+            else:
+                eff_title = facts.title
+                eff_doc_type = facts.doc_type
+                eff_category = facts.category or art.category
+                eff_scope = facts.scope if scope_updated else (facts.scope or art.scope)
+                eff_account_ref = facts.account_ref
+                eff_mask = facts.mask
+                eff_product = facts.product
             updated = Artifact(
                 artifact_id=art.artifact_id,
                 path=new_path,
@@ -507,7 +1102,7 @@ class Stage:
                 provider=art.provider,
                 kind=art.kind,
                 period=art.period,
-                currency=art.currency,
+                currency=facts.currency,
                 valid=art.valid,
                 error=art.error,
                 observed_start=art.observed_start,
@@ -515,8 +1110,17 @@ class Stage:
                 meta=merged_meta,
                 content_addressed=art.content_addressed,
                 rows=art.rows,
+                title=eff_title,
+                doc_type=eff_doc_type,
+                category=eff_category,
+                scope=eff_scope,
+                account_ref=eff_account_ref,
+                mask=eff_mask,
+                product=eff_product,
+                facts_missing=facts.facts_missing,
             )
             self._artifacts[idx] = updated
+            self._sync_missing_facts_warnings(art.artifact_id, art.facts_missing, updated.facts_missing)
             return updated
         return None
 
@@ -602,6 +1206,35 @@ class Stage:
         self._status = status
         return status
 
+    @staticmethod
+    def _coalesce_verified_intervals(
+        raw: Iterable[tuple[str, str] | list[str]] | None,
+    ) -> list[list[str]]:
+        if not raw:
+            return []
+        parsed: list[tuple[date, date]] = []
+        for item in raw:
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                continue
+            try:
+                sd = date.fromisoformat(str(item[0] or "").strip()[:10])
+                ed = date.fromisoformat(str(item[1] or "").strip()[:10])
+            except ValueError:
+                continue
+            if sd <= ed:
+                parsed.append((sd, ed))
+        if not parsed:
+            return []
+        parsed.sort()
+        merged: list[tuple[date, date]] = [parsed[0]]
+        for sd, ed in parsed[1:]:
+            prev_s, prev_e = merged[-1]
+            if sd <= prev_e + timedelta(days=1):
+                merged[-1] = (prev_s, max(prev_e, ed))
+            else:
+                merged.append((sd, ed))
+        return [[s.isoformat(), e.isoformat()] for s, e in merged]
+
     def record_coverage(
         self,
         artifact_id: str,
@@ -610,6 +1243,9 @@ class Stage:
         covered_to: str = "",
         exhausted: bool = True,
         truncated_reason: str = "",
+        verified_intervals: Iterable[tuple[str, str] | list[str]] | None = None,
+        account_ref: str | None = None,
+        account_refs: Iterable[str] | None = None,
     ) -> None:
         if self.spec is not None and str(artifact_id) not in self.spec.artifact_map():
             raise ValueError(f"Undeclared artifact_id {artifact_id!r} for provider {self.spec.id!r}")
@@ -620,6 +1256,21 @@ class Stage:
         }
         if truncated_reason:
             entry["truncated_reason"] = str(truncated_reason)
+        coalesced = self._coalesce_verified_intervals(verified_intervals)
+        if coalesced:
+            entry["verified_intervals"] = coalesced
+        refs: set[str] = set()
+        if account_ref is not None:
+            clean_ref = str(account_ref).strip()
+            if clean_ref:
+                refs.add(clean_ref)
+        if account_refs is not None:
+            for raw_ref in account_refs:
+                clean_ref = str(raw_ref or "").strip()
+                if clean_ref:
+                    refs.add(clean_ref)
+        if refs:
+            entry["account_refs"] = sorted(refs)
         self._coverage[str(artifact_id)] = entry
 
     def ensure_default_coverage(
@@ -711,8 +1362,80 @@ class Stage:
             "coverage": dict(self.coverage),
             "timings_s": dict(timings_s or {}),
         }
-        if diagnostics:
-            payload["diagnostics"] = dict(diagnostics)
+        diag_out: dict[str, Any] = dict(diagnostics) if diagnostics else {}
+        if self._warnings:
+            existing_warnings = list(diag_out.get("warnings") or [])
+            for w in self._warnings:
+                if w not in existing_warnings:
+                    existing_warnings.append(w)
+            diag_out["warnings"] = existing_warnings
+        if diag_out:
+            payload["diagnostics"] = diag_out
+        if self._confirmations or self._has_inventory_observed:
+            observed_out: dict[str, Any] = {}
+            if self._has_inventory_observed:
+                if period_start is not None or period_end is not None:
+                    win: dict[str, str] = {}
+                    if period_start is not None:
+                        win["from"] = period_start.isoformat()
+                    if period_end is not None:
+                        win["to"] = period_end.isoformat()
+                    observed_out["window"] = win
+                any_cov_unexhausted = any(
+                    isinstance(c, dict)
+                    and (c.get("exhausted") is False or bool(c.get("truncated_reason")))
+                    for c in self._coverage.values()
+                )
+                art_complete_map: dict[str, bool] = {}
+                all_obs_arts = set(self._observed_items.keys()) | set(
+                    self._observed_artifact_complete.keys()
+                )
+                for art_id in sorted(all_obs_arts):
+                    cov_entry = self._coverage.get(art_id)
+                    cov_ok = True
+                    if isinstance(cov_entry, dict):
+                        cov_ok = (
+                            cov_entry.get("exhausted") is not False
+                            and not bool(cov_entry.get("truncated_reason"))
+                        )
+                    art_ok = (
+                        self._observed_artifact_complete.get(art_id, True)
+                        and cov_ok
+                        and art_id not in self._errored_artifacts
+                        and art_id not in self._unexhausted_skips
+                        and not self._has_global_error
+                    )
+                    art_complete_map[art_id] = art_ok
+                overall_complete = (
+                    self._observed_complete
+                    and not self._errors
+                    and not self._has_global_error
+                    and not self._unexhausted_skips
+                    and not any_cov_unexhausted
+                    and all(art_complete_map.values())
+                )
+                observed_out["complete"] = overall_complete
+                if self._observed_accounts:
+                    observed_out["accounts"] = [
+                        dict(self._observed_accounts[k])
+                        for k in sorted(self._observed_accounts.keys())
+                    ]
+                if all_obs_arts:
+                    observed_out["artifacts"] = {
+                        art_id: {
+                            "complete": art_complete_map[art_id],
+                            "items": [dict(it) for it in self._observed_items.get(art_id, [])],
+                        }
+                        for art_id in sorted(all_obs_arts)
+                    }
+                if self._observed_unrecognized:
+                    observed_out["unrecognized"] = {
+                        k: self._observed_unrecognized[k]
+                        for k in sorted(self._observed_unrecognized.keys())
+                    }
+            if self._confirmations:
+                observed_out["confirmations"] = [dict(c) for c in self._confirmations]
+            payload["observed"] = observed_out
         if period_start is not None:
             payload["period_start"] = period_start.isoformat()
         if period_end is not None:

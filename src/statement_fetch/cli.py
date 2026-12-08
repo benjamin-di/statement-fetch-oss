@@ -264,6 +264,7 @@ def run_providers(*, json_output: bool = False, registry: api.PluginRegistry | N
                 "id": pid,
                 "display_name": pid,
                 "target_kind": "",
+                "runner": "",
                 "target": {},
                 "login_url": "",
                 "allowed_hosts": [],
@@ -423,6 +424,8 @@ def _run_fetch(args: argparse.Namespace, *, registry: api.PluginRegistry | None 
                 stage_dir=effective_stage_dir,
                 on_stage=_on_stage,
                 debug_dir=getattr(args, "debug_dir", None),
+                no_logoff=bool(getattr(args, "no_logoff", False)),
+                fail_if_logged_out=bool(getattr(args, "fail_if_logged_out", False)),
             )
         )
     except ValueError as exc:
@@ -450,7 +453,11 @@ def _run_fetch(args: argparse.Namespace, *, registry: api.PluginRegistry | None 
 
     # Clean up empty auto-allocated stage dirs when nothing was staged and no manifest was kept.
     stage_cleaned = False
-    if auto_stage and result.status in ("login_timeout", "window_closed", "host_busy", "error") and not result.artifacts:
+    if (
+        auto_stage
+        and result.status in ("login_timeout", "login_required", "window_closed", "host_busy", "error")
+        and not result.artifacts
+    ):
         shutil.rmtree(effective_stage_dir, ignore_errors=True)
         stage_cleaned = not effective_stage_dir.exists()
 
@@ -499,6 +506,7 @@ def _run_fetch(args: argparse.Namespace, *, registry: api.PluginRegistry | None 
         "empty": api.EXIT_OK,
         "partial": api.EXIT_PARTIAL,
         "login_timeout": api.EXIT_LOGIN_TIMEOUT,
+        "login_required": api.EXIT_LOGIN_TIMEOUT,
         "window_closed": api.EXIT_ERROR,
         "host_busy": api.EXIT_ERROR,
         "error": api.EXIT_ERROR,
@@ -823,6 +831,16 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional local directory to write redacted diagnostics and structural DOM/UI snapshot on non-ok fetch.",
+    )
+    ft.add_argument(
+        "--no-logoff",
+        action="store_true",
+        help="Skip provider logoff on teardown (dev/debug only).",
+    )
+    ft.add_argument(
+        "--fail-if-logged-out",
+        action="store_true",
+        help="Fail fast without waiting for login when the session is not already signed in (dev/debug only).",
     )
 
     ac = sub.add_parser("accounts", help="Discover and list accounts for an automated provider.")

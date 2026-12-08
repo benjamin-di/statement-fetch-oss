@@ -371,6 +371,9 @@ class AccountsLibrarySink:
             manifest_diagnostics = manifest.get("diagnostics")
             if isinstance(manifest_diagnostics, dict) and manifest_diagnostics:
                 complete_payload["diagnostics"] = manifest_diagnostics
+            manifest_observed = manifest.get("observed")
+            if isinstance(manifest_observed, dict) and manifest_observed:
+                complete_payload["observed"] = manifest_observed
             complete_headers: dict[str, str] = {
                 "Authorization": f"Bearer {resolved['token']}",
                 "Content-Type": "application/json",

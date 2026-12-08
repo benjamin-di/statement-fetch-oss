@@ -332,3 +332,63 @@ def test_accounts_library_sink_fail_closed_before_network_on_tampered_sha_and_pa
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_accounts_library_sink_forwards_observed_inventory_on_complete(tmp_path: Path):
+    received_complete: list[dict] = []
+    token = "test-observed-forward-token-32ch!!"
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length)
+            if self.path.endswith("/complete"):
+                received_complete.append(json.loads(body.decode("utf-8")))
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+                return
+            self.send_response(HTTPStatus.CREATED)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status":"created","document":{"document_id":"doc_1"}}')
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        stage = api.Stage("example-bank", stage_dir=tmp_path / "stage_obs")
+        stage.observe_account(ref="100001", kind="checking", currency="USD")
+        stage.observe_item("statement", key="stmt-2026-11", period="2026-11", account_ref="100001")
+        stage.observe_unrecognized("unknown_notice", count=2)
+        stage.record_confirmation("statement", "otp_required", "timed_out", waited_s=12.5)
+        manifest_path = stage.write_manifest(period_start=date(2026, 11, 1), period_end=date(2026, 11, 30))
+
+        sink = AccountsLibrarySink()
+        cfg = {"endpoint": f"http://127.0.0.1:{port}/api/ingest", "token": token, "actor": "alice"}
+        res = sink.deliver(manifest_path, config=cfg, dry_run=False)
+        assert res.ok is True
+        assert len(received_complete) == 1
+        obs = received_complete[0].get("observed")
+        assert isinstance(obs, dict)
+        manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert obs == manifest_data["observed"]
+        assert obs["complete"] is True
+        assert obs["accounts"] == [{"ref": "100001", "kind": "current", "currency": "USD"}]
+        assert "statement" in obs["artifacts"]
+        assert obs["artifacts"]["statement"]["complete"] is True
+        assert len(obs["artifacts"]["statement"]["items"]) == 1
+        assert sum(obs["unrecognized"].values()) == 2
+        assert obs["confirmations"] == [{
+            "artifact": "statement",
+            "reason": "otp_required",
+            "outcome": "timed_out",
+            "waited_s": 12.5,
+        }]
+    finally:
+        srv.shutdown()
+        srv.server_close()

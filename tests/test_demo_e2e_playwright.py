@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import threading
 from datetime import date
@@ -496,6 +497,98 @@ def test_native_page_popup_interstitial_download_captured_and_popup_closed(tmp_p
             assert saved.is_file() and saved.read_bytes() == demo.DEMO_PDF
             assert host._ctx is not None
             assert len(host._ctx.pages) == 1, f"Expected download-only popup to close, left {len(host._ctx.pages)} pages"
+
+    try:
+        _run_with_available_browser(_run)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_native_page_flight_recorder_captures_loopback_http_and_console_errors(tmp_path: Path):
+    """Real Chromium E2E: NativePage records redacted HTTP 403/500 + console.error into network-errors.json."""
+
+    class _ErrHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if self.path.startswith("/api/export"):
+                self.send_response(HTTPStatus.FORBIDDEN)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Set-Cookie", "sid=SUPERSECRETCOOKIE")
+                self.end_headers()
+                self.wfile.write(b'{"error":"denied"}')
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"<html><body><h1>Portal</h1></body></html>")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _ErrHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    class _FailingProvider:
+        spec = api.ProviderSpec(
+            id="loopback-err",
+            display_name="Loopback Err",
+            target=api.WebTarget(
+                login_url=f"http://127.0.0.1:{port}/",
+                allowed_hosts=("127.0.0.1",),
+            ),
+            artifacts=(api.ArtifactSpec(id="pdf", default=True),),
+        )
+
+        async def is_logged_in(self, session: api.Page) -> bool:
+            return True
+
+        async def fetch(self, session: api.Page, req: api.FetchRequest, stage: api.Stage) -> None:
+            await session.evaluate(
+                "async () => { "
+                "console.error('export failed token=SECRET_CONSOLE_VAL'); "
+                "await fetch('/api/export?token=SECRET_QUERY_VAL').catch(() => {}); "
+                "}"
+            )
+            await session.sleep(0.1)
+            raise RuntimeError("simulated export failure")
+
+        async def logoff(self, session: api.Page) -> None:
+            return None
+
+    async def _run(factory):
+        debug_dir = tmp_path / "debug-bundle"
+        host = api.PlaywrightHost(headless=True, playwright_factory=factory)
+        req = api.FetchRequest(
+            period_start=date(2026, 10, 1),
+            period_end=date(2026, 10, 31),
+            artifacts=("pdf",),
+            login_timeout_s=15.0,
+        )
+        res = await api.run_async_fetch(
+            _FailingProvider(),
+            host,
+            req,
+            stage_dir=tmp_path / "stage",
+            debug_dir=debug_dir,
+        )
+        if res.status == "error" and any(
+            any(m in e for m in ("Executable doesn't exist", "browserType.launch", "BrowserType.launch"))
+            for e in res.errors
+        ):
+            raise RuntimeError(res.errors[0])
+        assert res.status == "error"
+        net_path = debug_dir / "network-errors.json"
+        assert net_path.is_file()
+        assert (net_path.stat().st_mode & 0o777) == 0o600
+        raw = net_path.read_text(encoding="utf-8")
+        assert "SECRET_QUERY_VAL" not in raw
+        assert "SECRET_CONSOLE_VAL" not in raw
+        assert "SUPERSECRETCOOKIE" not in raw
+        events = json.loads(raw)["events"]
+        assert any(e.get("kind") == "response" and e.get("status") == 403 and "?" not in e.get("url", "") for e in events)
+        assert any(e.get("kind") == "console_error" for e in events)
+        assert "network-errors.json" not in json.dumps(res.diagnostics)
 
     try:
         _run_with_available_browser(_run)

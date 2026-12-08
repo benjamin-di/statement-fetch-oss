@@ -4,12 +4,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import inspect
 import json
 import logging
 import math
 import shutil
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -19,10 +20,13 @@ from ._contracts import (
     AccountsProvider,
     AccountsRequest,
     AccountValidatingProvider,
+    ConfirmationOutcome,
+    ConfirmationWaiter,
     FetchRequest,
     FetchResult,
     Host,
     HostBusyError,
+    LoginRequiredError,
     LoginTimeoutError,
     LoginWaiter,
     Page,
@@ -39,9 +43,10 @@ from ._diagnostics import (
     MAX_DIAGNOSTIC_BYTES,
     STRUCTURAL_DOM_SNAPSHOT_JS,
     DiagnosticRecorder,
+    summarize_ui_snapshot,
     write_debug_bundle,
 )
-from ._staging import Stage
+from ._staging import Stage, _ConfirmationHandler
 
 log = logging.getLogger("statement-fetch.runner")
 
@@ -400,14 +405,115 @@ async def evaluate_large_json(
     return res
 
 
-def _validate_login_timeout(login_timeout_s: float) -> float:
+def _validate_timeout(value: float, *, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid {name}: {value!r}")
     try:
-        val = float(login_timeout_s)
+        val = float(value)
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid login_timeout_s: {login_timeout_s!r}") from exc
+        raise ValueError(f"Invalid {name}: {value!r}") from exc
     if not math.isfinite(val) or val <= 0:
-        raise ValueError(f"login_timeout_s must be a finite positive number, got {login_timeout_s!r}")
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
     return val
+
+
+def _validate_login_timeout(login_timeout_s: float) -> float:
+    return _validate_timeout(login_timeout_s, name="login_timeout_s")
+
+
+def make_confirmation_handler(
+    session: Any,
+    stage: Stage,
+    *,
+    display_name: str,
+    budget_s: float,
+    enabled: bool = False,
+    poll_interval: float = WATCH_EVERY,
+    on_waiting: Callable[[str, str], None] | None = None,
+    on_resumed: Callable[[], None] | None = None,
+) -> _ConfirmationHandler:
+    """Build a bounded, shared-budget mid-run confirmation coordinator bound to `session` and `stage`.
+
+    When ``enabled`` is ``False`` (the default), requests never invoke
+    ``session.wait_for_confirmation`` and immediately record ``"not_requested"``
+    in ``observed.confirmations``.
+    """
+    remaining_budget_s = _validate_timeout(budget_s, name="confirmation_timeout_s")
+    cleared_keys: set[tuple[str, str, str]] = set()
+
+    async def _handle(
+        artifact_id: str,
+        reason: str,
+        check_cleared: Callable[[], Awaitable[bool]],
+        *,
+        timeout_s: float | None = None,
+        key: str = "",
+    ) -> ConfirmationOutcome:
+        nonlocal remaining_budget_s
+        if not enabled:
+            stage.record_confirmation(artifact_id, reason, "not_requested", 0.0)
+            return "not_requested"
+
+        if not isinstance(session, ConfirmationWaiter):
+            stage.record_confirmation(artifact_id, reason, "unsupported", 0.0)
+            return "unsupported"
+
+        dedup_key = (str(artifact_id), str(reason), str(key))
+        if dedup_key in cleared_keys:
+            stage.record_confirmation(artifact_id, reason, "timed_out", 0.0)
+            return "timed_out"
+
+        if remaining_budget_s <= 0.0:
+            stage.record_confirmation(artifact_id, reason, "timed_out", 0.0)
+            return "timed_out"
+
+        effective_timeout = remaining_budget_s
+        if timeout_s is not None:
+            requested = _validate_timeout(timeout_s, name="timeout_s")
+            effective_timeout = min(remaining_budget_s, requested)
+
+        waiting_emitted = False
+
+        def _notify_waiting() -> None:
+            nonlocal waiting_emitted
+            if not waiting_emitted:
+                waiting_emitted = True
+                if on_waiting is not None:
+                    with contextlib.suppress(Exception):
+                        on_waiting(artifact_id, reason)
+
+        t_start = time.monotonic()
+        returned_normally = False
+        try:
+            raw_outcome = await session.wait_for_confirmation(
+                check_cleared,
+                artifact_id=artifact_id,
+                reason=reason,
+                display_name=display_name,
+                timeout_s=effective_timeout,
+                poll_interval=poll_interval,
+                on_waiting=_notify_waiting,
+            )
+            returned_normally = True
+        finally:
+            elapsed = max(0.0, time.monotonic() - t_start)
+            if returned_normally and waiting_emitted and on_resumed is not None:
+                with contextlib.suppress(Exception):
+                    on_resumed()
+
+        if raw_outcome == "unsupported":
+            stage.record_confirmation(artifact_id, reason, "unsupported", elapsed)
+            return "unsupported"
+
+        remaining_budget_s = max(0.0, remaining_budget_s - elapsed)
+        if raw_outcome is True or raw_outcome == "cleared":
+            cleared_keys.add(dedup_key)
+            stage.record_confirmation(artifact_id, reason, "cleared", elapsed)
+            return "cleared"
+        stage.record_confirmation(artifact_id, reason, "timed_out", elapsed)
+        return "timed_out"
+
+    return _handle
 
 
 def validate_fetch_request(provider: Provider[Any], req: FetchRequest) -> tuple[str, ...]:
@@ -418,6 +524,11 @@ def validate_fetch_request(provider: Provider[Any], req: FetchRequest) -> tuple[
             f"period_start ({req.period_start.isoformat()}) must be on or before period_end ({req.period_end.isoformat()})."
         )
     _validate_login_timeout(req.login_timeout_s)
+    _validate_timeout(req.confirmation_timeout_s, name="confirmation_timeout_s")
+    if not isinstance(req.confirmation_handback, bool):
+        raise ValueError(f"confirmation_handback must be a boolean, got {req.confirmation_handback!r}")
+    if not isinstance(req.include_gated_history, bool):
+        raise ValueError(f"include_gated_history must be a boolean, got {req.include_gated_history!r}")
     resolved = spec.resolve_artifacts(req.artifacts)
     if req.accounts and not spec.supports_accounts:
         raise ValueError(f"Provider {spec.id!r} does not support --accounts filtering.")
@@ -446,27 +557,39 @@ def _validate_host_target_compatibility(provider: Provider[Any], host: Host[Any,
         )
 
 
-async def _capture_session_snapshot(session: Any) -> tuple[str | None, str | None]:
-    """Best-effort capture of a redacted text-stripped DOM snapshot (Web) or UI snapshot (Android)."""
+async def _capture_session_snapshot(session: Any) -> tuple[str | None, str | None, str]:
+    """Best-effort capture of a structural DOM snapshot or UI snapshot (with optional focus)."""
     if session is None:
-        return None, None
+        return None, None, ""
     eval_fn = getattr(session, "evaluate", None)
     if callable(eval_fn):
         try:
             dom = await asyncio.wait_for(eval_fn(STRUCTURAL_DOM_SNAPSHOT_JS), timeout=5.0)
             if isinstance(dom, str):
-                return dom, None
+                return dom, None, ""
         except Exception as exc:
             log.debug("debug DOM snapshot capture failed: %s", exc)
+    diag_snap_fn = getattr(session, "diagnostic_snapshot", None)
+    if callable(diag_snap_fn):
+        try:
+            res = await asyncio.wait_for(diag_snap_fn(), timeout=10.0)
+            if isinstance(res, tuple) and len(res) == 2:
+                raw_focus, raw_ui = res
+                focus = raw_focus if isinstance(raw_focus, str) else ""
+                ui = raw_ui if isinstance(raw_ui, str) else None
+                return None, ui, focus
+        except Exception as exc:
+            log.debug("diagnostic UI snapshot capture failed: %s", exc)
+        return None, None, ""
     snap_fn = getattr(session, "snapshot", None)
     if callable(snap_fn):
         try:
             ui = await asyncio.wait_for(snap_fn(), timeout=10.0)
             if isinstance(ui, str):
-                return None, ui
+                return None, ui, ""
         except Exception as exc:
             log.debug("debug UI snapshot capture failed: %s", exc)
-    return None, None
+    return None, None, ""
 
 
 async def run_authenticated_session(
@@ -482,6 +605,8 @@ async def run_authenticated_session(
     poll_interval: float = WATCH_EVERY,
     diagnostics: DiagnosticRecorder | None = None,
     on_before_close: Callable[[Any], Any] | None = None,
+    no_logoff: bool = False,
+    fail_if_logged_out: bool = False,
 ) -> Any:
     """Single authenticated session lifecycle shared by `fetch` and `accounts`."""
     _validate_host_target_compatibility(provider, host, target)
@@ -502,6 +627,7 @@ async def run_authenticated_session(
         if callable(attach_host):
             attach_host(diagnostics)
 
+    interrupted = False
     try:
         _emit_stage("opening")
         t_open = time.monotonic()
@@ -532,7 +658,24 @@ async def run_authenticated_session(
         async def _guarded_is_logged_in() -> bool:
             return bool(await provider.is_logged_in(session))
 
-        if isinstance(session, LoginWaiter):
+        if fail_if_logged_out:
+            _emit_stage("login_check")
+            try:
+                is_signed_in = await asyncio.wait_for(
+                    _guarded_is_logged_in(),
+                    timeout=min(15.0, valid_timeout),
+                )
+            except (asyncio.CancelledError, SessionClosedError):
+                raise
+            except (asyncio.TimeoutError, Exception) as exc:
+                log.debug("fail_if_logged_out is_logged_in check failed: %s", exc)
+                is_signed_in = False
+            finally:
+                timing_buf["login"] = round(time.monotonic() - t_login, 3)
+            if not is_signed_in:
+                raise LoginRequiredError("Session is not logged in (--fail-if-logged-out).")
+            logged_in = True
+        elif isinstance(session, LoginWaiter):
             raw_post_login = getattr(provider, "is_post_login_url", None)
             if callable(raw_post_login):
                 if allowed_web_hosts:
@@ -599,14 +742,23 @@ async def run_authenticated_session(
             timing_buf["login"] = round(time.monotonic() - t_login, 3)
 
         return await action(session, timing_buf)
+    except Exception:
+        if diagnostics is not None:
+            diagnostics.freeze_stage()
+        raise
+    except BaseException:
+        interrupted = True
+        if diagnostics is not None:
+            diagnostics.freeze_stage()
+        raise
     finally:
-        if on_before_close is not None and session is not None:
-            with contextlib.suppress(Exception):
-                maybe_coro = on_before_close(session)
-                if asyncio.iscoroutine(maybe_coro):
-                    await maybe_coro
         try:
-            if logged_in and session is not None:
+            if not interrupted and on_before_close is not None and session is not None:
+                with contextlib.suppress(Exception):
+                    maybe_coro = on_before_close(session)
+                    if asyncio.iscoroutine(maybe_coro):
+                        await maybe_coro
+            if logged_in and session is not None and not no_logoff:
                 _emit_stage("logoff")
                 try:
                     await asyncio.wait_for(provider.logoff(session), timeout=8.0)
@@ -665,6 +817,8 @@ async def run_async_fetch(
     on_live_view: Callable[[str], None] | None = None,
     poll_interval: float = WATCH_EVERY,
     debug_dir: Path | None = None,
+    no_logoff: bool = False,
+    fail_if_logged_out: bool = False,
 ) -> FetchResult:
     """Single async fetch orchestration path built on `run_authenticated_session`."""
     requested_artifacts = validate_fetch_request(provider, req)
@@ -677,6 +831,9 @@ async def run_async_fetch(
         accounts=req.accounts,
         options=normalized_opts,
         login_timeout_s=req.login_timeout_s,
+        confirmation_timeout_s=req.confirmation_timeout_s,
+        confirmation_handback=req.confirmation_handback,
+        include_gated_history=req.include_gated_history,
         skip_existing=req.skip_existing,
         existing_keys=req.existing_keys,
     )
@@ -700,7 +857,7 @@ async def run_async_fetch(
         diag = recorder.to_dict(include_steps=True, max_bytes=MAX_DIAGNOSTIC_BYTES)
         if debug_dir is not None:
             with contextlib.suppress(Exception):
-                write_debug_bundle(debug_dir, diagnostics=diag)
+                write_debug_bundle(debug_dir, diagnostics=recorder.to_local_dict())
         return FetchResult(
             provider=provider.spec.id,
             status="error",
@@ -711,7 +868,7 @@ async def run_async_fetch(
             diagnostics=diag,
         )
 
-    captured_debug: dict[str, str | None] = {"dom": None, "ui": None}
+    captured_debug: dict[str, Any] = {"dom": None, "ui": None, "extra": None, "artifacts": None, "done": False}
     completed_ok = {"value": False}
 
     def _emit_stage(name: str) -> None:
@@ -720,25 +877,90 @@ async def run_async_fetch(
             with contextlib.suppress(Exception):
                 on_stage(name)
 
-    async def _before_close(sess: Any) -> None:
-        if debug_dir is None or completed_ok["value"]:
+    async def _capture_failure_evidence(sess: Any) -> None:
+        if captured_debug["done"] or completed_ok["value"] or sess is None:
             return
-        dom, ui = await _capture_session_snapshot(sess)
+        captured_debug["done"] = True
+        has_eval = callable(getattr(sess, "evaluate", None))
+        has_diag_snap = callable(getattr(sess, "diagnostic_snapshot", None))
+        has_snap = callable(getattr(sess, "snapshot", None))
+        dom: str | None = None
+        ui: str | None = None
+        focus = ""
+        if has_eval:
+            if debug_dir is not None:
+                dom, _, _ = await _capture_session_snapshot(sess)
+        elif has_diag_snap or has_snap:
+            _, ui, focus = await _capture_session_snapshot(sess)
+            if ui is not None or focus:
+                summary: dict[str, Any] = summarize_ui_snapshot(ui) if ui is not None else {"fp": "", "nodes": 0, "roles": {}}
+                if focus:
+                    summary["focus"] = focus
+                recorder.add_ui_probe("close", summary)
         captured_debug["dom"] = dom
         captured_debug["ui"] = ui
+        if debug_dir is not None:
+            extra_fn = getattr(sess, "debug_snapshots", None)
+            if callable(extra_fn):
+                with contextlib.suppress(Exception):
+                    extra = extra_fn()
+                    if isinstance(extra, Mapping) and extra:
+                        captured_debug["extra"] = dict(extra)
+            art_fn = getattr(sess, "debug_artifacts", None)
+            if callable(art_fn):
+                with contextlib.suppress(Exception):
+                    raw_art = art_fn()
+                    if inspect.isawaitable(raw_art):
+                        raw_art = await asyncio.wait_for(raw_art, timeout=10.0)
+                    if isinstance(raw_art, Mapping) and raw_art:
+                        captured_debug["artifacts"] = {
+                            str(k): v
+                            for k, v in raw_art.items()
+                            if isinstance(k, str) and isinstance(v, str)
+                        }
+
+    async def _before_close(sess: Any) -> None:
+        await _capture_failure_evidence(sess)
 
     async def _action(sess: Any, session_timings: dict[str, float]) -> FetchResult:
         _emit_stage("downloading")
         t_dl = time.monotonic()
-        await provider.fetch(sess, effective_req, stage)
+
+        def _on_confirmation_waiting(art: str, rsn: str) -> None:
+            recorder.record("confirmation_waiting", detail=f"{art}:{rsn}")
+            _emit_stage("confirmation_waiting")
+
+        stage.attach_confirmation_handler(
+            make_confirmation_handler(
+                sess,
+                stage,
+                display_name=provider.spec.display_name,
+                budget_s=effective_req.confirmation_timeout_s,
+                enabled=effective_req.confirmation_handback,
+                poll_interval=poll_interval,
+                on_waiting=_on_confirmation_waiting,
+                on_resumed=lambda: _emit_stage("downloading"),
+            )
+        )
+        try:
+            await provider.fetch(sess, effective_req, stage)
+        finally:
+            stage.attach_confirmation_handler(None)
         session_timings["download"] = round(time.monotonic() - t_dl, 3)
+        for t_key, t_val in stage.timings_s.items():
+            session_timings.setdefault(t_key, t_val)
 
         _emit_stage("validating")
         status = stage.finalize(requested_artifacts, req.period_start, req.period_end)
         session_timings["total"] = round(time.monotonic() - t0, 3)
 
         completed_ok["value"] = status == "ok"
+        if status != "ok":
+            recorder.freeze_stage()
+            await _capture_failure_evidence(sess)
         diag = recorder.to_dict(include_steps=(status != "ok"), max_bytes=MAX_DIAGNOSTIC_BYTES)
+        if stage.warnings:
+            diag["warnings"] = list(stage.warnings)
         manifest_path = stage.write_manifest(
             timings_s=session_timings,
             period_start=req.period_start,
@@ -777,9 +999,11 @@ async def run_async_fetch(
             with contextlib.suppress(Exception):
                 write_debug_bundle(
                     debug_dir,
-                    diagnostics=diag,
+                    diagnostics=recorder.to_local_dict(),
                     dom_snapshot=captured_debug["dom"],
                     ui_snapshot=captured_debug["ui"],
+                    extra_snapshots=captured_debug["extra"],
+                    extra_artifacts=captured_debug["artifacts"],
                 )
         manifest_path: Path | None = None
         kept_dir: Path | None = stage.root
@@ -820,17 +1044,27 @@ async def run_async_fetch(
             on_live_view=on_live_view,
             poll_interval=poll_interval,
             diagnostics=recorder,
-            on_before_close=_before_close if debug_dir is not None else None,
+            on_before_close=_before_close,
+            no_logoff=no_logoff,
+            fail_if_logged_out=fail_if_logged_out,
         )
         if debug_dir is not None and res.status != "ok":
             with contextlib.suppress(Exception):
                 write_debug_bundle(
                     debug_dir,
-                    diagnostics=res.diagnostics,
+                    diagnostics=recorder.to_local_dict(),
                     dom_snapshot=captured_debug["dom"],
                     ui_snapshot=captured_debug["ui"],
+                    extra_snapshots=captured_debug["extra"],
+                    extra_artifacts=captured_debug["artifacts"],
                 )
         return res
+    except LoginRequiredError as exc:
+        return _finalize_failed_fetch(
+            exc,
+            status="login_required",
+            default_msg="Session is not logged in (--fail-if-logged-out).",
+        )
     except LoginTimeoutError as exc:
         return _finalize_failed_fetch(
             exc,
