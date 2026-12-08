@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.21.3] - 2026-12-08
+
+### Fixed
+- IBKR monthly Activity Statement backfills no longer stop after the first PDF: the provider reopens the Run modal (which the portal hides after each "Download PDF") before every further month.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible with `2.21.2`.
+
+## [2.21.2] - 2026-12-08
+
+### Fixed
+- Bankinter term-deposit exports that span a renewal (`RENOVACAO S/ CAPITALIZACAO` or `C/ CAPITALIZACAO`) pass validation again; the renewal row restates the principal and restarts the balance chain instead of failing with `balance unchanged`.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible with `2.21.1`.
+
 ## [2.21.1] - 2026-12-08
 
 _Catch-up release syncing the public package with core changes from 2.4.2 through 2.21.0._
