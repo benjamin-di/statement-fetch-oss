@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.22.0] - 2026-12-09
+
+### Added
+- Hosted sign-in window runs can keep a private, host-local failure bundle (diagnostics, frame list, text-free page structure, network flight recorder, screenshot) when they end without a clean result. Opt in with `STATEMENT_FETCH_WINDOW_DEBUG_DIR` pointing at a dedicated directory; the newest five bundles under 24 hours old are kept and nothing is uploaded.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.21.3`.
+
 ## [2.21.3] - 2026-12-08
 
 ### Fixed
