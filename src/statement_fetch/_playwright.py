@@ -724,8 +724,7 @@ async def _attach_cdp_host_guard(
                 with contextlib.suppress(Exception):
                     await cdp.detach()
             return False
-        tree = await cdp.send("Page.getFrameTree")
-        main_frame_id = str(((tree or {}).get("frameTree") or {}).get("frame", {}).get("id") or "")
+        main_frame_id = await _cdp_main_frame_id(cdp)
         cdp.on("Fetch.requestPaused", lambda p: _spawn_task(task_bag, _on_paused(p)))
         await cdp.send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": "Request"}]})
         if sessions is not None:
@@ -737,6 +736,22 @@ async def _attach_cdp_host_guard(
         log.debug("CDP Fetch guard unavailable, falling back to route guard: %s", exc)
         return False
     return True
+
+
+async def _cdp_main_frame_id(cdp: Any) -> str:
+    """Main frame id of the session's page target, read without waiting on the page.
+
+    A page target's id is its main frame's id. ``Target.getTargetInfo`` answers at once, whereas
+    ``Page.getFrameTree`` waits while the page's first navigation is held, which is exactly when
+    a popup's guard is attached (the context route holds that navigation until the guard is on).
+    """
+    with contextlib.suppress(Exception):
+        info = await cdp.send("Target.getTargetInfo")
+        target = (info or {}).get("targetInfo") or {}
+        if target.get("type") == "page" and target.get("targetId"):
+            return str(target["targetId"])
+    tree = await cdp.send("Page.getFrameTree")
+    return str(((tree or {}).get("frameTree") or {}).get("frame", {}).get("id") or "")
 
 
 async def _safe_goto(page: Any, url: str) -> None:

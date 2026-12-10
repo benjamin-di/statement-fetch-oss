@@ -2,6 +2,177 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.29.0] - 2026-12-10
+
+### Fixed
+- Maintenance release for private provider modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.28.0`.
+
+## [2.28.0] - 2026-12-10
+
+### Added
+- `FetchRequest.time_budget_s`: the seconds a runner gives `provider.fetch` before it stops the run; `None` means no limit.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.27.2`.
+
+## [2.27.2] - 2026-12-10
+
+### Fixed
+- Maintenance release for private provider modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.27.1`.
+
+## [2.27.1] - 2026-12-10
+
+### Fixed
+- Maintenance release for private provider modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.27.0`.
+
+## [2.27.0] - 2026-12-09
+
+### Fixed
+- Maintenance release for private provider modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.26.2`.
+
+## [2.26.2] - 2026-12-09
+
+### Fixed
+- Maintenance release for private provider modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.26.1`.
+
+## [2.26.1] - 2026-12-09
+
+### Fixed
+- Maintenance release for private provider modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.26.0`.
+
+## [2.26.0] - 2026-12-09
+
+### Added
+- Android sessions can open custom-scheme deep links (`AndroidDevice.open_deep_link`); web, file, content and intent URLs are refused.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.25.1`.
+
+## [2.25.1] - 2026-12-09
+
+### Fixed
+- Maintenance release for private provider modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.25.0`.
+
+## [2.25.0] - 2026-12-09
+
+### Added
+- Maintenance release for private provider modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.24.2`.
+
+## [2.24.2] - 2026-12-09
+
+### Fixed
+- Maintenance release for private provider modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.24.1`.
+
+## [2.24.1] - 2026-12-09
+
+### Fixed
+- Maintenance release for private provider modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.24.0`.
+
+## [2.24.0] - 2026-12-09
+
+### Added
+- `statement-fetch fetch --confirmation-handback` (with `--confirmation-timeout`, default 600 s) lets an attended run wait for the person to clear a mid-run confirmation instead of stopping with `not_requested`. The default stays off.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.23.1`.
+
+## [2.23.1] - 2026-12-09
+
+### Fixed
+- Maintenance release for private provider modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.23.0`.
+
+## [2.23.0] - 2026-12-09
+
+### Added
+- Maintenance release for private provider modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.22.4`.
+
+## [2.22.4] - 2026-12-09
+
+### Fixed
+- Maintenance release for private provider modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.22.3`.
+
+## [2.22.3] - 2026-12-09
+
+### Fixed
+- Hosted sign-in window runs that find nothing new (status `empty`, no errors) are treated as clean: they no longer attach the step trail to their diagnostics or keep a host-local failure bundle.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.22.2`.
+
+## [2.22.2] - 2026-12-09
+
+### Fixed
+- Maintenance release for private provider modules; the exported core APIs are unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.22.1`.
+
+## [2.22.1] - 2026-12-09
+
+### Fixed
+- Downloads that a page opens in a popup no longer time out under the sign-in window host guard: the per-popup guard now reads the popup's main frame id from its target info instead of waiting on the navigation the context route is holding. Host confinement is unchanged.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.22.0`.
+
 ## [2.22.0] - 2026-12-09
 
 ### Added

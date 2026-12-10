@@ -339,6 +339,8 @@ def _run_fetch(args: argparse.Namespace, *, registry: api.PluginRegistry | None 
             accounts=raw_accts,
             options=opts,
             login_timeout_s=float(args.login_timeout),
+            confirmation_handback=bool(getattr(args, "confirmation_handback", False)),
+            confirmation_timeout_s=float(getattr(args, "confirmation_timeout", 600.0)),
             skip_existing=bool(args.skip_existing),
             existing_keys=existing_keys,
         )
@@ -815,6 +817,20 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     )
     ft.add_argument("--dry-run", action="store_true", help="Validate options and print execution plan without launching a session host.")
     ft.add_argument("--login-timeout", type=float, default=600.0, help="Seconds to wait for login (default: 600).")
+    ft.add_argument(
+        "--confirmation-handback",
+        action="store_true",
+        help=(
+            "Hand mid-run confirmations (for example a payment PIN) back to the person at the device "
+            "and wait for them to clear, instead of failing at once. Use only for attended runs."
+        ),
+    )
+    ft.add_argument(
+        "--confirmation-timeout",
+        type=float,
+        default=600.0,
+        help="Total seconds to wait across mid-run confirmations (default: 600).",
+    )
     ft.add_argument("--upload", action="store_true", help="Deliver staged files to the target sink after fetching.")
     ft.add_argument("--dry-run-upload", action="store_true", help="Run sink dry-run after fetching (retains staged files).")
     ft.add_argument("--sink", default="auto", help="Upload sink: auto (dir), dir, or any installed sink id.")
