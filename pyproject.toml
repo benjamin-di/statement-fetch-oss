@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "statement-fetch"
-version = "2.29.0"
+version = "2.30.0"
 description = "Zero-LLM async fetcher, structural validator, and pluggable sink runner for statements, invoices, and documents from authenticated portals and apps."
 readme = "README.md"
 license = "MIT"
@@ -26,8 +26,12 @@ Homepage = "https://github.com/benjamin-di/statement-fetch-oss"
 Repository = "https://github.com/benjamin-di/statement-fetch-oss"
 
 [project.optional-dependencies]
+pdf = [
+    "pypdf>=5,<7",
+]
 playwright = [
     "playwright>=1.52,<2",
+    "pypdf>=5,<7",
 ]
 
 [project.scripts]
@@ -35,6 +39,10 @@ statement-fetch = "statement_fetch.cli:main"
 
 [project.entry-points."statement_fetch.providers"]
 example-bank = "statement_fetch.providers.example_bank:ExampleBankProvider"
+deutsche-bank = "statement_fetch.providers.deutsche_bank:DeutscheBankProvider"
+ibkr = "statement_fetch.providers.ibkr:IbkrProvider"
+paypal = "statement_fetch.providers.paypal:PaypalProvider"
+revolut = "statement_fetch.providers.revolut:RevolutProvider"
 
 [project.entry-points."statement_fetch.sinks"]
 dir = "statement_fetch.sinks.directory:DirectorySink"
@@ -44,6 +52,7 @@ accounts-library = "statement_fetch.sinks.accounts_library:AccountsLibrarySink"
 playwright = "statement_fetch._playwright:PlaywrightHostPlugin"
 chrome = "statement_fetch._playwright:ChromeHostPlugin"
 chrome-attach = "statement_fetch._playwright:CdpChromeHostPlugin"
+agent-device = "statement_fetch._agent_device:AgentDeviceHostPlugin"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/statement_fetch"]

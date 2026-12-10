@@ -7,7 +7,11 @@ import re
 from pathlib import Path
 
 from statement_fetch import api
+from statement_fetch.providers.deutsche_bank import DeutscheBankProvider
 from statement_fetch.providers.example_bank import ExampleBankProvider
+from statement_fetch.providers.ibkr import IbkrProvider
+from statement_fetch.providers.paypal import PaypalProvider
+from statement_fetch.providers.revolut import RevolutProvider
 from statement_fetch.sinks.accounts_library import AccountsLibrarySink
 from statement_fetch.sinks.directory import DirectorySink
 
@@ -16,8 +20,10 @@ ROOT = Path(__file__).resolve().parents[1]
 # Complete allowlist of files belonging to the public OSS core surface.
 PUBLIC_PYTHON_FILES = [
     ROOT / "src/statement_fetch/__init__.py",
+    ROOT / "src/statement_fetch/_agent_device.py",
     ROOT / "src/statement_fetch/_contracts.py",
     ROOT / "src/statement_fetch/_diagnostics.py",
+    ROOT / "src/statement_fetch/_helpers.py",
     ROOT / "src/statement_fetch/_playwright.py",
     ROOT / "src/statement_fetch/_registry.py",
     ROOT / "src/statement_fetch/_runner.py",
@@ -27,15 +33,19 @@ PUBLIC_PYTHON_FILES = [
     ROOT / "src/statement_fetch/cli.py",
     ROOT / "src/statement_fetch/demo.py",
     ROOT / "src/statement_fetch/providers/__init__.py",
+    ROOT / "src/statement_fetch/providers/deutsche_bank.py",
     ROOT / "src/statement_fetch/providers/example_bank.py",
+    ROOT / "src/statement_fetch/providers/ibkr.py",
+    ROOT / "src/statement_fetch/providers/paypal.py",
+    ROOT / "src/statement_fetch/providers/revolut.py",
     ROOT / "src/statement_fetch/sinks/__init__.py",
     ROOT / "src/statement_fetch/sinks/accounts_library.py",
     ROOT / "src/statement_fetch/sinks/directory.py",
 ]
 
 PRIVATE_MODULES = frozenset({
-    "_agent_device",
     "_browse",
+    "_common",
     "_script_page",
     "_window_runner",
     "login_service",
@@ -43,9 +53,21 @@ PRIVATE_MODULES = frozenset({
     "validators",
 })
 
+PUBLIC_TEST_FILES = [
+    ROOT / "tests/test_accounts_library_sink.py",
+    ROOT / "tests/test_agent_device_host.py",
+    ROOT / "tests/test_async_core_and_example.py",
+    ROOT / "tests/test_deutsche_bank_extra.py",
+    ROOT / "tests/test_ibkr_provider.py",
+    ROOT / "tests/test_paypal_provider.py",
+    ROOT / "tests/test_public_hygiene.py",
+    ROOT / "tests/test_revolut_provider.py",
+]
+
 PUBLIC_FILES = [
     ROOT / "LICENSE",
     ROOT / "pyproject.toml",
+    ROOT / "docs/providers.md",
     *PUBLIC_PYTHON_FILES,
 ]
 
@@ -83,6 +105,13 @@ def test_public_core_has_no_rfc1918_iban_or_private_seam():
         text = path.read_text(encoding="utf-8")
         assert not _RFC1918_RE.search(text), f"RFC1918 IP literal found in {path}"
         assert not _IBAN_RE.search(text), f"IBAN-like literal found in {path}"
+    for path in PUBLIC_TEST_FILES:
+        assert path.is_file(), f"Missing expected public test file: {path}"
+        text = path.read_text(encoding="utf-8")
+        assert not _RFC1918_RE.search(text), f"RFC1918 IP literal found in {path}"
+        # Real ISO 13616 IBAN check digits are 02..98; synthetic test IBANs must use 00.
+        real_ibans = [m.group(0) for m in _IBAN_RE.finditer(text) if m.group(0)[2:4] != "00"]
+        assert not real_ibans, f"Non-synthetic IBAN-like literal found in {path}: {real_ibans}"
     for path in PUBLIC_PYTHON_FILES:
         text = path.read_text(encoding="utf-8")
         assert not re.search(r"\b_private\b", text), f"Public module must not reference _private: {path}"
@@ -92,7 +121,11 @@ def test_public_core_has_no_rfc1918_iban_or_private_seam():
 
 def test_public_plugins_import_exclusively_from_public_api():
     for plugin_path in (
+        ROOT / "src/statement_fetch/providers/deutsche_bank.py",
         ROOT / "src/statement_fetch/providers/example_bank.py",
+        ROOT / "src/statement_fetch/providers/ibkr.py",
+        ROOT / "src/statement_fetch/providers/paypal.py",
+        ROOT / "src/statement_fetch/providers/revolut.py",
         ROOT / "src/statement_fetch/sinks/accounts_library.py",
         ROOT / "src/statement_fetch/sinks/directory.py",
     ):
@@ -103,11 +136,18 @@ def test_public_plugins_import_exclusively_from_public_api():
 def test_public_protocols_exit_codes_and_timeout_unit_conventions():
     assert isinstance(ExampleBankProvider(), api.Provider)
     assert isinstance(ExampleBankProvider(), api.TargetResolvingProvider)
+    assert isinstance(DeutscheBankProvider(), api.Provider)
+    assert isinstance(DeutscheBankProvider(), api.AccountsProvider)
+    assert isinstance(IbkrProvider(), api.Provider)
+    assert isinstance(IbkrProvider(), api.TargetResolvingProvider)
+    assert isinstance(PaypalProvider(), api.Provider)
+    assert isinstance(RevolutProvider(), api.Provider)
     assert isinstance(DirectorySink(), api.Sink)
     assert isinstance(AccountsLibrarySink(), api.Sink)
     assert isinstance(api.PlaywrightHostPlugin(), api.HostPlugin)
     assert isinstance(api.ChromeHostPlugin(), api.HostPlugin)
     assert isinstance(api.CdpChromeHostPlugin(), api.HostPlugin)
+    assert isinstance(api.AgentDeviceHostPlugin(), api.HostPlugin)
 
     assert (api.EXIT_OK, api.EXIT_ERROR, api.EXIT_USAGE, api.EXIT_LOGIN_TIMEOUT, api.EXIT_PARTIAL) == (0, 1, 2, 3, 4)
 

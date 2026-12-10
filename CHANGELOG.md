@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.30.0] - 2026-12-10
+
+### Added
+- Bundled providers for Interactive Brokers (`ibkr`, with configurable `region` option), PayPal (`paypal`, with configurable `timezone` option), Revolut (`revolut`), and Deutsche Bank (`deutsche-bank`), plus `docs/providers.md`.
+- Public `agent-device` Android host (`AndroidDevice`, `AndroidTarget`, `AgentDeviceHost`) and `android/statement-sink/` helper app for Android providers, plus public provider helpers in `statement_fetch.api`.
+- Optional `[pdf]` extra (`pypdf`) for PDF statement validation.
+
+### Upgrade
+- Action required: None. Pass `--opt region=<region>` for regional IBKR portals or `--opt timezone=<iana-tz>` for non-UTC PayPal accounts.
+- Rollback: compatible; install `2.29.0`.
+
 ## [2.29.0] - 2026-12-10
 
 ### Fixed

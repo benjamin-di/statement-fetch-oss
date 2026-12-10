@@ -58,15 +58,27 @@ Verify a staged or exported manifest offline:
 uv run statement-fetch upload ./exported/manifest-*.json --local-only --json
 ```
 
-## Browser Hosts (`--host`)
+## Built-in Providers
 
-`statement-fetch` supports three built-in browser hosts (all via the optional `[playwright]` extra, with zero browser extensions or background daemons):
+In addition to `example-bank`, `statement-fetch` includes deterministic providers for:
+
+- **`ibkr`** — Interactive Brokers Client Portal (annual tax ZIPs, monthly/annual activity PDFs; regional entity portal selectable via `--opt region=...`)
+- **`paypal`** — PayPal personal accounts (monthly statement PDFs & activity CSVs; account timezone selectable via `--opt timezone=...`)
+- **`deutsche-bank`** — Deutsche Bank Germany (`meine.deutsche-bank.de` account/card turnovers & Postfach PDFs)
+- **`revolut`** — Revolut Personal on Android (`--host agent-device` + `android/statement-sink` share receiver)
+
+See [docs/providers.md](docs/providers.md) for artifacts, options, and setup details.
+
+## Session Hosts (`--host`)
+
+`statement-fetch` supports three built-in browser hosts (via the optional `[playwright]` extra, with zero browser extensions or background daemons) plus an Android host (`agent-device` via `adb`):
 
 | Host | Command | Best for | Confinement |
 |---|---|---|---|
-| `playwright` *(default)* | `--host playwright` | Isolated ephemeral Playwright Chromium | Full browser-context + CDP `Fetch.enable` + popup confinement |
+| `playwright` *(default for web)* | `--host playwright` | Isolated ephemeral Playwright Chromium | Full browser-context + CDP `Fetch.enable` + popup confinement |
 | `chrome` | `--host chrome` *(optional `--host-opt profile=<dir>`)* | Installed Google Chrome with a dedicated `0o700` persistent profile (keeps password-manager extensions & trusted-device cookies; no `playwright install chromium` needed) | Full browser-context + CDP `Fetch.enable` + popup confinement |
 | `chrome-attach` | `--host chrome-attach` *(optional `--host-opt cdp_url=...`)* | Attaching to your already-open Chrome via `chrome://inspect/#remote-debugging` (auto-discovers `DevToolsActivePort`, never closes Chrome or other tabs) | Tab-scoped CDP `Fetch.enable` (main tab + 3xx redirects + `fetch_bytes`; shares your live Chrome context) |
+| `agent-device` *(default for Android)* | `--host agent-device` *(optional `--host-opt serial=...`)* | Android mobile apps over `adb` + `agent-device` (e.g. `revolut`) | Package-allowlist foreground gating + flock device exclusion |
 
 ```bash
 # Check host readiness (does not require bundled Chromium for chrome / chrome-attach)
@@ -102,7 +114,7 @@ my-host = "my_pkg.host:MyHostPlugin"
 
 - Reference provider: `src/statement_fetch/providers/example_bank.py`
 - Reference sink: `src/statement_fetch/sinks/directory.py`
-- Built-in hosts: `PlaywrightHostPlugin`, `ChromeHostPlugin`, `CdpChromeHostPlugin` in `statement_fetch.api`
+- Built-in hosts: `PlaywrightHostPlugin`, `ChromeHostPlugin`, `CdpChromeHostPlugin`, `AgentDeviceHostPlugin` in `statement_fetch.api`
 - Versioning: the entry-point group names (`statement_fetch.providers`, `statement_fetch.sinks`, `statement_fetch.hosts`) and `statement_fetch.api` define the `API_VERSION = 2` compatibility boundary.
 
 ## CLI Exit Codes & Manifest Schema

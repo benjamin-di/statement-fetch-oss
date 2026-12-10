@@ -4,6 +4,12 @@ External and private plugins should import exclusively from `statement_fetch.api
 """
 from __future__ import annotations
 
+from ._agent_device import (
+    AgentDeviceHost,
+    AgentDeviceHostPlugin,
+    AndroidDevice,
+    AndroidTarget,
+)
 from ._contracts import (
     API_VERSION,
     DEFAULT_LOGIN_TIMEOUT_S,
@@ -61,6 +67,13 @@ from ._contracts import (
     WindowClosedError,
     resolve_date_range,
 )
+from ._helpers import (
+    format_artifact_filename,
+    is_allowed_post_login_url,
+    resolve_auto_widen,
+    slugify_doc_part,
+    subtract_months,
+)
 from ._playwright import (
     CdpChromeHost,
     CdpChromeHostPlugin,
@@ -114,6 +127,10 @@ __all__ = [
     "AccountsProvider",
     "AccountsRequest",
     "AccountValidatingProvider",
+    "AgentDeviceHost",
+    "AgentDeviceHostPlugin",
+    "AndroidDevice",
+    "AndroidTarget",
     "Artifact",
     "ArtifactSpec",
     "CdpChromeHost",
@@ -161,17 +178,22 @@ __all__ = [
     "WebTarget",
     "WindowClosedError",
     "evaluate_large_json",
+    "format_artifact_filename",
+    "is_allowed_post_login_url",
     "iter_verified_manifest_artifacts",
     "load_manifest",
     "open_private_exclusive",
     "parse_provider_options",
     "publish_exclusive_file",
+    "resolve_auto_widen",
     "resolve_date_range",
     "resolve_provider_target",
     "run_async_accounts",
     "run_async_fetch",
     "sanitize_filename",
     "sha256_file",
+    "slugify_doc_part",
+    "subtract_months",
     "validate_csv",
     "validate_fetch_request",
     "validate_json",
