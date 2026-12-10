@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.30.1] - 2026-12-10
+
+### Fixed
+- Avoid a fake-clock race in `test_agent_device_wait_samples_keep_navigation_trail_and_failed_wait_evidence` on Python 3.11.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.30.0`.
+
 ## [2.30.0] - 2026-12-10
 
 ### Added

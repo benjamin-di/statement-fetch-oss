@@ -1561,7 +1561,8 @@ def test_agent_device_wait_samples_keep_navigation_trail_and_failed_wait_evidenc
         async def _watcher() -> None:
             for _ in range(5):
                 await sess.tap("@e9")
-                await asyncio.sleep(7.0)
+                # Yield without jumping the shared fake clock past diagnostic_snapshot's 5s probe budget.
+                await real_sleep(0)
 
         async def _trigger() -> None:
             return None
@@ -1594,7 +1595,6 @@ def test_agent_device_wait_samples_keep_navigation_trail_and_failed_wait_evidenc
         assert len(sess.debug_snapshots()) == 1
 
     asyncio.run(_run())
-    del real_sleep
 
 
 def test_agent_device_wait_samples_dedupe_on_focus_and_fingerprint(
