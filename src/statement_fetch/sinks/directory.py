@@ -159,17 +159,11 @@ class DirectorySink:
             for item, safe_name, target in planned:
                 tmp = dest_dir / f".part-{os.getpid()}-{secrets.token_hex(6)}-{safe_name}"
                 h = hashlib.sha256()
-                try:
-                    with item.path.open("rb") as rf, open_private_exclusive(tmp) as wf:
-                        while True:
-                            chunk = rf.read(65536)
-                            if not chunk:
-                                break
-                            h.update(chunk)
-                            wf.write(chunk)
-                except BaseException:
-                    tmp.unlink(missing_ok=True)
-                    raise
+                with item.path.open("rb") as rf, open_private_exclusive(tmp) as wf:
+                    staged_temps.append((item, safe_name, target, tmp, item.sha256))
+                    while chunk := rf.read(65536):
+                        h.update(chunk)
+                        wf.write(chunk)
                 actual_sha = h.hexdigest()
                 if not hmac.compare_digest(actual_sha, item.sha256):
                     tmp.unlink(missing_ok=True)
@@ -185,7 +179,6 @@ class DirectorySink:
                         tmp.unlink(missing_ok=True)
                         failed.append({"name": safe_name, "error": "destination file exists with different bytes"})
                         continue
-                staged_temps.append((item, safe_name, target, tmp, actual_sha))
 
             if failed:
                 for _item, _name, _target, tmp, _sha in staged_temps:

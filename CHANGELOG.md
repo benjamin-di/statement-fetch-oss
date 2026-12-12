@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.30.2] - 2026-12-12
+
+### Fixed
+- Respect sink requests to retain staged files and remove temporary exports after destination read errors.
+
+### Upgrade
+- Action required: None.
+- Rollback: compatible; install `2.30.1`.
+
 ## [2.30.1] - 2026-12-10
 
 ### Fixed

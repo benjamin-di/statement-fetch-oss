@@ -2753,3 +2753,26 @@ def test_facts_runtime_scope_preserves_account_ref_and_mask(tmp_path: Path):
     assert r_fixed.mask == "654321"
     assert r_fixed.facts_missing == ()
     assert "facts_missing:notice:account_ref" not in stage.warnings
+
+
+def test_delivery_cleans_temp_on_destination_read_error(tmp_path, monkeypatch):
+    stage = api.Stage("example-bank", stage_dir=tmp_path / "stage")
+    stage.add_bytes(SAMPLE_CSV, artifact_id="csv", kind="current", period="2026-11", filename="sample.csv")
+    manifest = stage.write_manifest()
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    target = dest / "sample.csv"
+    target.write_bytes(b"original")
+    original_open = Path.open
+
+    def fail_read(path, *args, **kwargs):
+        if path == target:
+            raise OSError("destination read failed")
+        return original_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", fail_read)
+        with pytest.raises(OSError, match="destination read failed"):
+            DirectorySink().deliver(manifest, config={"dir": str(dest)})
+    assert list(dest.iterdir()) == [target]
+    assert target.read_bytes() == b"original"

@@ -488,7 +488,12 @@ def _run_fetch(args: argparse.Namespace, *, registry: api.PluginRegistry | None 
             sink_payload = sres.to_dict()
             if not sres.ok:
                 sink_rc = api.EXIT_ERROR
-            elif auto_stage and not is_dry_run_upload and result.status in ("ok", "empty") and result.stage_dir and result.stage_dir.exists():
+            elif (
+                auto_stage and not is_dry_run_upload
+                and not sres.details.get("retain_stage")
+                and result.status in ("ok", "empty")
+                and result.stage_dir and result.stage_dir.exists()
+            ):
                 shutil.rmtree(result.stage_dir, ignore_errors=True)
                 stage_cleaned = not result.stage_dir.exists()
         except Exception as exc:

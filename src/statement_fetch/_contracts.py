@@ -736,6 +736,8 @@ class FetchResult:
 
 @dataclass(frozen=True)
 class SinkResult:
+    """Set details["retain_stage"] to True when success still requires the staged originals."""
+
     sink_id: str
     ok: bool
     status: str
