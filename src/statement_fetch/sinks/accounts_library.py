@@ -344,6 +344,19 @@ class AccountsLibrarySink:
             else:
                 manifest_status = "ok"
 
+            # Keep the original manifest intact for retry. Older collectors also
+            # need a safe projection when a transfer failed before completion.
+            failed_names = {failure["name"] for failure in failed}
+            failed_ids = {
+                str(item.entry.get("artifact_id") or "").strip()
+                for item in verified_items if item.name in failed_names
+            }
+            if failed and (not failed_ids or "" in failed_ids):
+                failed_ids = set(art_ids)
+            if failed:
+                manifest_coverage = {
+                    key: value for key, value in manifest_coverage.items() if key not in failed_ids
+                }
             complete_url = f"{resolved['endpoint'].rstrip('/')}/complete"
             complete_payload: dict[str, Any] = {
                 "run_id": resolved["run_id"],
@@ -358,6 +371,8 @@ class AccountsLibrarySink:
                 "duplicate_count": duplicate_count,
                 "documents": ingested_docs,
                 "coverage": manifest_coverage,
+                "delivery_failed": bool(failed),
+                "failed_artifacts": sorted(failed_ids),
                 "errors": all_errors,
                 "skipped": manifest_skipped,
             }

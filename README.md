@@ -127,3 +127,13 @@ my-host = "my_pkg.host:MyHostPlugin"
 ```bash
 make check
 ```
+
+## Acquisition evidence
+
+Use `Stage.record_coverage(..., account_ref=...)` to record separate account results
+for an artifact. When account results differ, the artifact summary remains incomplete and
+`by_account` holds the individual results. Reading a manifest leaves the stage
+unchanged. Call `Stage.finalize` to update live accounting.
+
+Use `--include-gated-history` only to explicitly opt in to provider-supported
+historical retrieval. It is off by default and does not replace confirmation.

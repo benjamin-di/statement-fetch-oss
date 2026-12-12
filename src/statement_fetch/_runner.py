@@ -11,8 +11,10 @@ import math
 import shutil
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
+from dataclasses import replace
+from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from ._contracts import (
@@ -525,6 +527,8 @@ def validate_fetch_request(provider: Provider[Any], req: FetchRequest) -> tuple[
         )
     _validate_login_timeout(req.login_timeout_s)
     _validate_timeout(req.confirmation_timeout_s, name="confirmation_timeout_s")
+    if req.time_budget_s is not None:
+        _validate_timeout(req.time_budget_s, name="time_budget_s")
     if not isinstance(req.confirmation_handback, bool):
         raise ValueError(f"confirmation_handback must be a boolean, got {req.confirmation_handback!r}")
     if not isinstance(req.include_gated_history, bool):
@@ -536,6 +540,79 @@ def validate_fetch_request(provider: Provider[Any], req: FetchRequest) -> tuple[
         provider.validate_accounts(req.accounts)
     parse_provider_options(req.options, spec)
     return resolved
+
+
+def normalize_fetch_request(provider: Provider[Any], req: FetchRequest) -> FetchRequest:
+    """Validate `req` and return a normalized copy preserving all `FetchRequest` fields."""
+    resolved_artifacts = validate_fetch_request(provider, req)
+    normalized_opts = parse_provider_options(req.options, provider.spec)
+    return replace(req, artifacts=resolved_artifacts, options=normalized_opts)
+
+
+async def _execute_provider_fetch(
+    provider: Provider[Any],
+    session: Any,
+    req: FetchRequest,
+    stage: Stage,
+    *,
+    timings: dict[str, float],
+    poll_interval: float = WATCH_EVERY,
+    on_confirmation_waiting: Callable[[str, str], None] | None = None,
+    on_confirmation_resumed: Callable[[], None] | None = None,
+) -> None:
+    """Attach confirmation handler, run `provider.fetch`, detach handler, and merge download timings."""
+    stage.attach_confirmation_handler(
+        make_confirmation_handler(
+            session,
+            stage,
+            display_name=provider.spec.display_name,
+            budget_s=req.confirmation_timeout_s,
+            enabled=req.confirmation_handback,
+            poll_interval=poll_interval,
+            on_waiting=on_confirmation_waiting,
+            on_resumed=on_confirmation_resumed,
+        )
+    )
+    t_dl = time.monotonic()
+    try:
+        await provider.fetch(session, req, stage)
+    finally:
+        stage.attach_confirmation_handler(None)
+        timings["download"] = round(time.monotonic() - t_dl, 3)
+        for t_key, t_val in stage.timings_s.items():
+            timings.setdefault(t_key, t_val)
+
+
+def _finalize_stage_outcome(
+    stage: Stage,
+    *,
+    requested_artifacts: tuple[str, ...],
+    period_start: date,
+    period_end: date,
+    timings: dict[str, float],
+    started_at: float,
+) -> Literal["ok", "empty", "partial", "error"]:
+    """Finalize stage accounting/coverage and stamp total elapsed time."""
+    status = stage.finalize(requested_artifacts, period_start, period_end)
+    timings["total"] = round(time.monotonic() - started_at, 3)
+    return status
+
+
+def _build_diagnostics_dict(
+    recorder: DiagnosticRecorder,
+    stage: Stage | None,
+    *,
+    include_steps: bool,
+) -> dict[str, Any]:
+    """Build redacted diagnostics payload while preserving stage warnings."""
+    diag = recorder.to_dict(include_steps=include_steps, max_bytes=MAX_DIAGNOSTIC_BYTES)
+    if stage is not None and stage.warnings:
+        existing_warnings = list(diag.get("warnings") or [])
+        for w in stage.warnings:
+            if w not in existing_warnings:
+                existing_warnings.append(w)
+        diag["warnings"] = existing_warnings
+    return diag
 
 
 def resolve_provider_target(provider: Provider[Any], req: FetchRequest | AccountsRequest) -> Target:
@@ -785,10 +862,7 @@ async def run_async_accounts(
         raise ValueError(f"Provider {provider.spec.id!r} does not support `accounts` discovery.")
     _validate_login_timeout(req.login_timeout_s)
     normalized_opts = parse_provider_options(req.options, provider.spec)
-    effective_req = AccountsRequest(
-        login_timeout_s=req.login_timeout_s,
-        options=normalized_opts,
-    )
+    effective_req = replace(req, options=normalized_opts)
     target = resolve_provider_target(provider, effective_req)
     _validate_host_target_compatibility(provider, host, target)
 
@@ -821,22 +895,8 @@ async def run_async_fetch(
     fail_if_logged_out: bool = False,
 ) -> FetchResult:
     """Single async fetch orchestration path built on `run_authenticated_session`."""
-    requested_artifacts = validate_fetch_request(provider, req)
-    normalized_opts = parse_provider_options(req.options, provider.spec)
-    effective_req = FetchRequest(
-        period_start=req.period_start,
-        period_end=req.period_end,
-        explicit_range=req.explicit_range,
-        artifacts=requested_artifacts,
-        accounts=req.accounts,
-        options=normalized_opts,
-        login_timeout_s=req.login_timeout_s,
-        confirmation_timeout_s=req.confirmation_timeout_s,
-        confirmation_handback=req.confirmation_handback,
-        include_gated_history=req.include_gated_history,
-        skip_existing=req.skip_existing,
-        existing_keys=req.existing_keys,
-    )
+    effective_req = normalize_fetch_request(provider, req)
+    requested_artifacts = effective_req.artifacts
     t0 = time.monotonic()
     timings: dict[str, float] = {}
     recorder = DiagnosticRecorder()
@@ -854,7 +914,7 @@ async def run_async_fetch(
     except Exception as exc:
         recorder.set_error(exc)
         timings["total"] = round(time.monotonic() - t0, 3)
-        diag = recorder.to_dict(include_steps=True, max_bytes=MAX_DIAGNOSTIC_BYTES)
+        diag = _build_diagnostics_dict(recorder, None, include_steps=True)
         if debug_dir is not None:
             with contextlib.suppress(Exception):
                 write_debug_bundle(debug_dir, diagnostics=recorder.to_local_dict())
@@ -924,43 +984,37 @@ async def run_async_fetch(
 
     async def _action(sess: Any, session_timings: dict[str, float]) -> FetchResult:
         _emit_stage("downloading")
-        t_dl = time.monotonic()
 
         def _on_confirmation_waiting(art: str, rsn: str) -> None:
             recorder.record("confirmation_waiting", detail=f"{art}:{rsn}")
             _emit_stage("confirmation_waiting")
 
-        stage.attach_confirmation_handler(
-            make_confirmation_handler(
-                sess,
-                stage,
-                display_name=provider.spec.display_name,
-                budget_s=effective_req.confirmation_timeout_s,
-                enabled=effective_req.confirmation_handback,
-                poll_interval=poll_interval,
-                on_waiting=_on_confirmation_waiting,
-                on_resumed=lambda: _emit_stage("downloading"),
-            )
+        await _execute_provider_fetch(
+            provider,
+            sess,
+            effective_req,
+            stage,
+            timings=session_timings,
+            poll_interval=poll_interval,
+            on_confirmation_waiting=_on_confirmation_waiting,
+            on_confirmation_resumed=lambda: _emit_stage("downloading"),
         )
-        try:
-            await provider.fetch(sess, effective_req, stage)
-        finally:
-            stage.attach_confirmation_handler(None)
-        session_timings["download"] = round(time.monotonic() - t_dl, 3)
-        for t_key, t_val in stage.timings_s.items():
-            session_timings.setdefault(t_key, t_val)
 
         _emit_stage("validating")
-        status = stage.finalize(requested_artifacts, req.period_start, req.period_end)
-        session_timings["total"] = round(time.monotonic() - t0, 3)
+        status = _finalize_stage_outcome(
+            stage,
+            requested_artifacts=requested_artifacts,
+            period_start=req.period_start,
+            period_end=req.period_end,
+            timings=session_timings,
+            started_at=t0,
+        )
 
         completed_ok["value"] = status == "ok"
         if status != "ok":
             recorder.freeze_stage()
             await _capture_failure_evidence(sess)
-        diag = recorder.to_dict(include_steps=(status != "ok"), max_bytes=MAX_DIAGNOSTIC_BYTES)
-        if stage.warnings:
-            diag["warnings"] = list(stage.warnings)
+        diag = _build_diagnostics_dict(recorder, stage, include_steps=(status != "ok"))
         manifest_path = stage.write_manifest(
             timings_s=session_timings,
             period_start=req.period_start,
@@ -992,9 +1046,12 @@ async def run_async_fetch(
         err_msg = str(exc) or default_msg
         if record_stage_error or stage.artifacts:
             stage.error(err_msg)
-            stage._apply_coverage_poisoning()
+            if stage.artifacts:
+                stage.finalize(requested_artifacts, req.period_start, req.period_end)
+            else:
+                stage._apply_coverage_poisoning()
         timings["total"] = round(time.monotonic() - t0, 3)
-        diag = recorder.to_dict(include_steps=True, max_bytes=MAX_DIAGNOSTIC_BYTES)
+        diag = _build_diagnostics_dict(recorder, stage, include_steps=True)
         if debug_dir is not None:
             with contextlib.suppress(Exception):
                 write_debug_bundle(
@@ -1087,7 +1144,7 @@ async def run_async_fetch(
         timings["total"] = round(time.monotonic() - t0, 3)
         if stage.artifacts:
             stage.error("Cancelled during fetch.")
-            diag = recorder.to_dict(include_steps=True, max_bytes=MAX_DIAGNOSTIC_BYTES)
+            diag = _build_diagnostics_dict(recorder, stage, include_steps=True)
             with contextlib.suppress(Exception):
                 stage.write_manifest(
                     timings_s=timings,

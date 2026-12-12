@@ -2776,3 +2776,195 @@ def test_delivery_cleans_temp_on_destination_read_error(tmp_path, monkeypatch):
             DirectorySink().deliver(manifest, config={"dir": str(dest)})
     assert list(dest.iterdir()) == [target]
     assert target.read_bytes() == b"original"
+
+
+def test_run_async_fetch_preserves_all_fetch_request_fields_including_time_budget(tmp_path: Path):
+    seen_reqs: list[api.FetchRequest] = []
+
+    class _InspectReqProvider:
+        spec = api.ProviderSpec(
+            id="inspect-req",
+            display_name="Inspect Req",
+            target=api.WebTarget(
+                login_url="https://sample.invalid/login",
+                allowed_hosts=("sample.invalid",),
+            ),
+            artifacts=(api.ArtifactSpec(id="csv", validator=api.validate_csv),),
+            options=(api.OptionSpec(name="mode", type="str", default="standard"),),
+        )
+
+        async def is_logged_in(self, pg: api.Page) -> bool:
+            return True
+
+        async def fetch(self, pg: api.Page, req: api.FetchRequest, stage: api.Stage) -> None:
+            seen_reqs.append(req)
+            stage.add_bytes(SAMPLE_CSV, artifact_id="csv", kind="txns", period="2026-11", filename="out.csv")
+
+        async def logoff(self, pg: api.Page) -> None:
+            return None
+
+    prov = _InspectReqProvider()
+    req = api.FetchRequest(
+        period_start=date(2026, 11, 1),
+        period_end=date(2026, 11, 30),
+        explicit_range=True,
+        artifacts=("all",),
+        accounts=(),
+        options={},
+        login_timeout_s=123.0,
+        confirmation_timeout_s=45.0,
+        confirmation_handback=True,
+        include_gated_history=True,
+        skip_existing=True,
+        existing_keys=("prior.csv",),
+        time_budget_s=17.5,
+    )
+    res = asyncio.run(api.run_async_fetch(prov, _FakeHost(_FakePage(tmp_path)), req, stage_dir=tmp_path / "stage"))
+    assert res.status == "ok"
+    assert len(seen_reqs) == 1
+    got = seen_reqs[0]
+    assert got.artifacts == ("csv",)
+    assert got.options == {"mode": "standard"}
+    assert got.explicit_range is True
+    assert got.login_timeout_s == 123.0
+    assert got.confirmation_timeout_s == 45.0
+    assert got.confirmation_handback is True
+    assert got.include_gated_history is True
+    assert got.skip_existing is True
+    assert got.existing_keys == ("prior.csv",)
+    assert got.time_budget_s == 17.5
+
+    for bad_budget in (0.0, -5.0, float("nan"), float("inf"), True):
+        bad_req = api.FetchRequest(
+            period_start=date(2026, 11, 1),
+            period_end=date(2026, 11, 30),
+            time_budget_s=bad_budget,  # type: ignore[arg-type]
+        )
+        with pytest.raises(ValueError, match="time_budget_s"):
+            api.validate_fetch_request(prov, bad_req)
+
+
+def test_run_async_fetch_preserves_warnings_and_download_timing_on_error_outcomes(tmp_path: Path):
+    class _WarnThenFailProvider:
+        spec = api.ProviderSpec(
+            id="warn-fail",
+            display_name="Warn Fail",
+            target=api.WebTarget(
+                login_url="https://sample.invalid/login",
+                allowed_hosts=("sample.invalid",),
+            ),
+            artifacts=(
+                api.ArtifactSpec(id="notice", category="advice", validator=api.validate_pdf),
+                api.ArtifactSpec(id="csv", category="data_export", validator=api.validate_csv),
+            ),
+        )
+
+        def __init__(self, *, stage_valid: bool) -> None:
+            self._stage_valid = stage_valid
+
+        async def is_logged_in(self, pg: api.Page) -> bool:
+            return True
+
+        async def fetch(self, pg: api.Page, req: api.FetchRequest, stage: api.Stage) -> None:
+            if self._stage_valid:
+                stage.add_bytes(
+                    SAMPLE_PDF,
+                    artifact_id="notice",
+                    kind="notice",
+                    period="2026-11",
+                    filename="notice.pdf",
+                    meta={"scope": "one"},
+                )
+            stage.add_timing("dl.notice", 0.12)
+            raise RuntimeError("boom after warning")
+
+        async def logoff(self, pg: api.Page) -> None:
+            return None
+
+    # 1. Partial outcome: valid artifact with facts_missing warning + post-login exception
+    res_partial = asyncio.run(
+        api.run_async_fetch(
+            _WarnThenFailProvider(stage_valid=True),
+            _FakeHost(_FakePage(tmp_path)),
+            api.FetchRequest(period_start=date(2026, 11, 1), period_end=date(2026, 11, 30)),
+            stage_dir=tmp_path / "stage-partial",
+        )
+    )
+    assert res_partial.status == "partial"
+    assert res_partial.diagnostics.get("warnings") == ["facts_missing:notice:account_ref"]
+    assert "download" in res_partial.timings_s
+    assert res_partial.timings_s.get("dl.notice") == 0.12
+    assert res_partial.manifest_path is not None
+    _, manifest_partial = api.load_manifest(res_partial.manifest_path)
+    assert res_partial.coverage == manifest_partial["coverage"]
+    assert list(res_partial.errors) == manifest_partial["errors"]
+    assert manifest_partial["diagnostics"]["warnings"] == res_partial.diagnostics["warnings"]
+
+    # 2. Pure error outcome: no valid artifacts + post-login exception still preserves download timing
+    res_err = asyncio.run(
+        api.run_async_fetch(
+            _WarnThenFailProvider(stage_valid=False),
+            _FakeHost(_FakePage(tmp_path)),
+            api.FetchRequest(period_start=date(2026, 11, 1), period_end=date(2026, 11, 30)),
+            stage_dir=tmp_path / "stage-err",
+        )
+    )
+    assert res_err.status == "error"
+    assert "download" in res_err.timings_s
+    assert res_err.timings_s.get("dl.notice") == 0.12
+    assert any("boom after warning" in e for e in res_err.errors)
+
+
+def test_cli_include_gated_history_explicit_opt_in(tmp_path: Path, monkeypatch, capsys):
+    seen_flags: list[bool] = []
+
+    class _GatedHistoryProvider:
+        spec = api.ProviderSpec(
+            id="gated-bank",
+            display_name="Gated Bank",
+            target=api.WebTarget(
+                login_url="https://sample.invalid/login",
+                allowed_hosts=("sample.invalid",),
+            ),
+            artifacts=(api.ArtifactSpec(id="csv", validator=api.validate_csv),),
+        )
+
+        async def is_logged_in(self, pg: api.Page) -> bool:
+            return True
+
+        async def fetch(self, pg: api.Page, req: api.FetchRequest, stage: api.Stage) -> None:
+            seen_flags.append(req.include_gated_history)
+            stage.add_bytes(SAMPLE_CSV, artifact_id="csv", kind="txns", period="2026-11", filename="out.csv")
+
+        async def logoff(self, pg: api.Page) -> None:
+            return None
+
+    class _DummyHostPlugin:
+        id = "dummy"
+        target_kind = "web"
+
+        def validate_config(self, cfg=None) -> None:
+            return None
+
+        def create(self, cfg=None):
+            return _FakeHost(_FakePage(tmp_path))
+
+        def check_health(self, cfg=None) -> dict[str, Any]:
+            return {"ok": True}
+
+    reg = api.PluginRegistry()
+    reg.register_provider(_GatedHistoryProvider())
+    reg.register_host(_DummyHostPlugin())
+    monkeypatch.setattr(cli, "get_plugin_registry", lambda: reg)
+
+    rc_default = cli.main(["fetch", "gated-bank", "--host", "dummy", "--month", "2026-11", "--json", "--quiet"])
+    assert rc_default == 0
+    _ = capsys.readouterr()
+
+    rc_opt_in = cli.main(
+        ["fetch", "gated-bank", "--host", "dummy", "--month", "2026-11", "--include-gated-history", "--json", "--quiet"]
+    )
+    assert rc_opt_in == 0
+    _ = capsys.readouterr()
+
+    assert seen_flags == [False, True]

@@ -12,6 +12,7 @@ import re
 import secrets
 import tempfile
 from collections.abc import Awaitable, Callable, Iterable, Mapping
+from copy import copy, deepcopy
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, NamedTuple, Protocol
@@ -772,7 +773,7 @@ class Stage:
 
     @property
     def coverage(self) -> dict[str, dict[str, Any]]:
-        return {k: dict(v) for k, v in self._coverage.items()}
+        return deepcopy(self._coverage)
 
     def add(
         self,
@@ -1151,6 +1152,10 @@ class Stage:
         for aid, entry in self._coverage.items():
             if not isinstance(entry, dict):
                 continue
+            if self._has_global_error or aid in self._errored_artifacts or aid in self._unexhausted_skips:
+                # Unscoped failures cannot safely be attributed to a single account.
+                if entry.pop("by_account", None) is not None and entry.get("truncated_reason") == "account_scoped":
+                    entry.pop("truncated_reason")
             if self._has_global_error or aid in self._errored_artifacts:
                 entry["exhausted"] = False
                 if not entry.get("truncated_reason"):
@@ -1271,7 +1276,34 @@ class Stage:
                     refs.add(clean_ref)
         if refs:
             entry["account_refs"] = sorted(refs)
-        self._coverage[str(artifact_id)] = entry
+        key = str(artifact_id)
+        previous = self._coverage.get(key)
+        if previous and bool(previous.get("account_refs")) != bool(refs):
+            # An incomplete portal-wide observation limits every account. A
+            # complete one cannot override more specific evidence.
+            scoped, broad = (entry, previous) if refs else (previous, entry)
+            entry = broad if not broad["exhausted"] or broad.get("truncated_reason") else scoped
+        elif refs and previous and set(previous["account_refs"]) != refs:
+            # A v1 reader sees only a conservative summary. Never combine one
+            # account's date range with a different account's exhaustion flag.
+            rows = previous.get("by_account")
+            if rows is None:
+                prior = {k: v for k, v in previous.items() if k != "account_refs"}
+                rows = [dict(prior, account_ref=ref) for ref in previous["account_refs"]]
+            indexed = {row["account_ref"]: row for row in rows}
+            evidence = {k: v for k, v in entry.items() if k != "account_refs"}
+            for ref in refs:
+                indexed[ref] = dict(evidence, account_ref=ref)
+            ordered = sorted(indexed)
+            if all(row == dict(evidence, account_ref=ref) for ref, row in indexed.items()):
+                entry["account_refs"] = ordered
+            else:
+                entry = {
+                    "covered_from": "", "covered_to": "", "exhausted": False,
+                    "truncated_reason": "account_scoped", "account_refs": ordered,
+                    "by_account": [indexed[ref] for ref in ordered],
+                }
+        self._coverage[key] = entry
 
     def ensure_default_coverage(
         self,
@@ -1322,29 +1354,22 @@ class Stage:
         requested_artifacts: tuple[str, ...] | list[str] | None = None,
         diagnostics: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Finalize coverage/status and build the canonical Manifest v1 payload dict."""
-        if period_start is not None and period_end is not None:
-            default_arts: list[str] = []
-            if requested_artifacts is not None:
-                default_arts.extend(str(a) for a in requested_artifacts if str(a).strip())
-            else:
-                for art in self._artifacts:
-                    if art.artifact_id and art.artifact_id not in default_arts:
-                        default_arts.append(art.artifact_id)
-                for sk in self._skipped:
-                    aid = str(sk.get("artifact") or "").strip()
-                    if aid and aid not in default_arts:
-                        default_arts.append(aid)
-            if default_arts:
-                self.ensure_default_coverage(
-                    default_arts,
-                    period_start,
-                    period_end,
-                    has_errors=bool(self._errors),
-                )
-        self._apply_coverage_poisoning()
-        status = self._compute_status()
-        self._status = status
+        """Build a detached report without certifying evidence on the live stage."""
+        snapshot = copy(self)
+        snapshot._coverage = self.coverage
+        snapshot._errors = list(self._errors)
+        snapshot._errored_artifacts = self._errored_artifacts.copy()
+        if requested_artifacts is None:
+            requested_artifacts = sorted(
+                {a.artifact_id for a in self._artifacts} | {s["artifact"] for s in self._skipped}
+            )
+        status = snapshot.finalize(requested_artifacts, period_start, period_end)
+        return snapshot._render_manifest(status, timings_s, period_start, period_end, diagnostics)
+
+    def _render_manifest(
+        self, status: str, timings_s: dict[str, float] | None, period_start: date | None,
+        period_end: date | None, diagnostics: dict[str, Any] | None,
+    ) -> dict[str, Any]:
         try:
             tool_version = importlib.metadata.version("statement-fetch")
         except importlib.metadata.PackageNotFoundError:
@@ -1440,7 +1465,7 @@ class Stage:
             payload["period_start"] = period_start.isoformat()
         if period_end is not None:
             payload["period_end"] = period_end.isoformat()
-        return payload
+        return deepcopy(payload)
 
     def write_manifest(
         self,

@@ -341,6 +341,7 @@ def _run_fetch(args: argparse.Namespace, *, registry: api.PluginRegistry | None 
             login_timeout_s=float(args.login_timeout),
             confirmation_handback=bool(getattr(args, "confirmation_handback", False)),
             confirmation_timeout_s=float(getattr(args, "confirmation_timeout", 600.0)),
+            include_gated_history=bool(getattr(args, "include_gated_history", False)),
             skip_existing=bool(args.skip_existing),
             existing_keys=existing_keys,
         )
@@ -835,6 +836,11 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
         type=float,
         default=600.0,
         help="Total seconds to wait across mid-run confirmations (default: 600).",
+    )
+    ft.add_argument(
+        "--include-gated-history",
+        action="store_true",
+        help="Opt in to fetching gated historical archive items when supported by the provider.",
     )
     ft.add_argument("--upload", action="store_true", help="Deliver staged files to the target sink after fetching.")
     ft.add_argument("--dry-run-upload", action="store_true", help="Run sink dry-run after fetching (retains staged files).")

@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.31.0] - 2026-12-12
+
+### Added
+- Report account-specific coverage and artifact-level delivery failures. Expose gated history through explicit CLI opt-in.
+
+### Fixed
+- Keep manifest reads independent of live accounting and preserve request budgets, warnings and download timings across runners.
+
+### Upgrade
+- Action required: None.
+- Rollback: Compatible with `2.30.2`. Existing collectors can resume with the earlier artifact summary.
+
 ## [2.30.2] - 2026-12-12
 
 ### Fixed

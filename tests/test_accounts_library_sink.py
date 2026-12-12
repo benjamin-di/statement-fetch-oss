@@ -155,6 +155,9 @@ def test_accounts_library_sink_deliver_dry_run_sha_tamper_and_redirect_refusal(t
         )
         assert r_redir.ok is False and len(r_redir.failed) == 1
         assert "Refused redirect" in r_redir.failed[0]["error"]
+        failure = json.loads(received[-1]["body"])
+        assert failure["delivery_failed"] and failure["failed_artifacts"] == ["csv"]
+        assert "csv" not in failure["coverage"]
 
         # 4. SHA-256 tamper is rejected before network call
         target_csv = next((tmp_path / "stage").glob("*.csv"))
@@ -392,3 +395,64 @@ def test_accounts_library_sink_forwards_observed_inventory_on_complete(tmp_path:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_manifest_snapshot_cannot_supply_missing_provider_evidence(tmp_path):
+    stage = api.Stage("example-bank", stage_dir=tmp_path / "stage")
+    start, end = date(2026, 11, 1), date(2026, 11, 30)
+    report = stage.to_manifest_payload(requested_artifacts=("pdf",), period_start=start, period_end=end)
+    assert stage.coverage == {}
+    assert report["status"] == "error"
+    assert stage.finalize(("pdf",), start, end) == "error"
+    assert report["coverage"] == stage.coverage
+
+
+def test_coverage_snapshot_preserves_distinct_account_evidence(tmp_path):
+    snapshots = []
+    for i, refs in enumerate([("alpha", "beta"), ("beta", "alpha")]):
+        stage = api.Stage("example-bank", stage_dir=tmp_path / str(i))
+        for ref in refs:
+            stage.record_coverage("pdf", account_ref=ref, exhausted=ref == "beta",
+                                  covered_from="2026-01-01", covered_to="2026-02-28",
+                                  truncated_reason="session_budget" if ref == "alpha" else "")
+        assert stage.finalize(("pdf",), date(2026, 1, 1), date(2026, 2, 28)) == "partial"
+        entry = stage.to_manifest_payload()["coverage"]["pdf"]
+        assert not entry["exhausted"] and not entry["covered_from"]
+        assert [(x["account_ref"], x["exhausted"]) for x in entry["by_account"]] == [
+            ("alpha", False), ("beta", True)]
+        snapshots.append(entry)
+        entry["by_account"][0]["exhausted"] = True
+        assert not stage.coverage["pdf"]["by_account"][0]["exhausted"]
+    assert snapshots[0] == snapshots[1]
+
+
+@pytest.mark.parametrize("scoped_failure", [True, False])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_mixed_scope_keeps_failure(tmp_path, scoped_failure, reverse):
+    stage = api.Stage("example-bank", stage_dir=tmp_path)
+    calls = [
+        dict(account_ref="alpha" if scoped_failure else None, exhausted=False, truncated_reason="short_scan"),
+        dict(account_ref=None if scoped_failure else "alpha", exhausted=True),
+    ]
+    for claim in reversed(calls) if reverse else calls:
+        stage.record_coverage("pdf", **claim)
+    entry = stage.coverage["pdf"]
+    assert not entry["exhausted"] and entry["truncated_reason"] == "short_scan"
+
+
+@pytest.mark.parametrize("reason", ["provider_error", "session_budget"])
+def test_uniform_accounts_and_poisoning(tmp_path, reason):
+    stage = api.Stage("example-bank", stage_dir=tmp_path)
+    for ref in ("alpha", "beta"):
+        stage.record_coverage("pdf", account_ref=ref, covered_from="2026-01-01", covered_to="2026-01-31")
+    assert stage.finalize(("pdf",), None, None) == "empty"
+    assert stage.coverage["pdf"]["account_refs"] == ["alpha", "beta"]
+    stage.record_coverage("pdf", account_ref="beta", exhausted=False)
+    assert "by_account" in stage.coverage["pdf"]
+    if reason == "provider_error":
+        stage.error("failed")
+    else:
+        stage.skip("pdf", reason, exhausted=False)
+    stage.finalize(("pdf",), None, None)
+    entry = stage.coverage["pdf"]
+    assert "by_account" not in entry and entry["truncated_reason"] == reason
