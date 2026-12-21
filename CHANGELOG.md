@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.31.1] - 2026-12-19
+
+### Fixed
+- Align bundled IBKR login service default with the documented neutral `global` region unless an explicit `options.region` is provided.
+
+### Upgrade
+- Action required: None.
+- Rollback: Compatible with `2.31.0`.
+
 ## [2.31.0] - 2026-12-12
 
 ### Added
