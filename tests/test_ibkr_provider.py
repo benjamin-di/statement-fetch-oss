@@ -289,3 +289,25 @@ def test_ibkr_portal_shell_without_a_valid_session_is_not_logged_in(tmp_path: Pa
     assert asyncio.run(prov.is_logged_in(page)) is False
     page.session_valid = True
     assert asyncio.run(prov.is_logged_in(page)) is True
+
+
+@pytest.mark.parametrize("stated,status", [(True, "empty"), (False, "partial")])
+def test_ibkr_missing_tax_year_list_needs_a_stated_reason(tmp_path: Path, monkeypatch, stated: bool, status: str) -> None:
+    from types import SimpleNamespace
+
+    from statement_fetch.providers import ibkr
+
+    class _NoYears(_FakeIbkrPage):
+        async def evaluate(self, expression: str, arg: Any = None, *, timeout_s: float = 60.0) -> Any:
+            if arg == ibkr._NO_TAX_FORMS_PATTERN:
+                return stated
+            return await super().evaluate(expression, arg, timeout_s=timeout_s)
+
+    ticks = iter(range(0, 100_000, 5))
+    monkeypatch.setattr(ibkr, "time", SimpleNamespace(monotonic=lambda: float(next(ticks))))
+    page = _NoYears(tmp_path)
+    page.available_tax_years = []
+    stage = api.Stage("ibkr", tmp_path / "stage", spec=IbkrProvider.spec)
+    req = api.FetchRequest(date(2025, 1, 1), date(2025, 12, 31), True, ("tax-forms",))
+    asyncio.run(IbkrProvider().fetch(page, req, stage))
+    assert stage.finalize(req.artifacts, req.period_start, req.period_end) == status

@@ -89,7 +89,9 @@ _DEFAULT_SESSION_BUDGET_S = 1080.0
 _WAVE_MONTHS = 6
 _PICKER_BURST_MAX = 10
 _PICKER_BURST_INTERVAL_MS = 100
-_STRUCTURAL_EMPTY_REASONS = frozenset({"empty:hub-not-active", "empty:item-missing", "empty:no-activity"})
+# The hub opened but the statement entry was not on screen: renamed or not rendered, not empty.
+_ITEM_MISSING = "item-missing"
+_STRUCTURAL_EMPTY_REASONS = frozenset({"empty:hub-not-active", "empty:no-activity"})
 _CURRENCIES_RE = re.compile(r"^[A-Za-z]{3}$")
 _SAFE_SLUG_RE = re.compile(r"[^a-z0-9-]+")
 _MONTH_ABBRS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
@@ -806,7 +808,7 @@ class RevolutProvider:
     ) -> str | None:
         """Navigate from Documents & statements hub to `<hub> -> <item_label>`.
 
-        Returns `None` when opened successfully, or a canonical `empty:*` skip reason.
+        Returns `None` when opened successfully, a canonical `empty:*` skip reason, or `item-missing`.
         Raises `RuntimeError` if Revolut re-locked or could not reach the Documents hub.
         """
         snap = await self._ensure_documents_hub(session)
@@ -851,7 +853,7 @@ class RevolutProvider:
                 stage.note("revolut.open_hub", f"hub={hub} item={item_label} status=item_missing")
             await session.back()
             await session.sleep(0.3)
-            return "empty:item-missing"
+            return _ITEM_MISSING
 
         await session.tap(_q("text", item_label))
         await session.sleep(0.5)
@@ -1640,6 +1642,12 @@ class RevolutProvider:
                                         completed_chunks[grp_aid] = list(aid_chunks[grp_aid])
                                 current_screen = None
                                 break
+                            if skip_reason == _ITEM_MISSING:
+                                # Only this artifact: a sibling may be held already and need no menu entry.
+                                stage.skip(aid, skip_reason, exhausted=False)
+                                failed_aids.add(aid)
+                                current_screen = None
+                                continue
                             stage.skip(aid, skip_reason)
                             completed_chunks[aid].append((chunk_start, chunk_end))
                             current_screen = None

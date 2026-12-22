@@ -549,6 +549,16 @@ def normalize_fetch_request(provider: Provider[Any], req: FetchRequest) -> Fetch
     return replace(req, artifacts=resolved_artifacts, options=normalized_opts)
 
 
+# A provider that watches `time_budget_s` itself may finish its last step in this extra time.
+TIME_BUDGET_GRACE_S: float = 30.0
+TIME_BUDGET_REASON = "time_budget"
+
+
+def _hard_limit_for(time_budget_s: float | None) -> float | None:
+    """Seconds after which the runner stops `fetch`; None without a budget."""
+    return None if time_budget_s is None else time_budget_s + min(TIME_BUDGET_GRACE_S, time_budget_s / 10)
+
+
 async def _execute_provider_fetch(
     provider: Provider[Any],
     session: Any,
@@ -560,22 +570,52 @@ async def _execute_provider_fetch(
     on_confirmation_waiting: Callable[[str, str], None] | None = None,
     on_confirmation_resumed: Callable[[], None] | None = None,
 ) -> None:
-    """Attach confirmation handler, run `provider.fetch`, detach handler, and merge download timings."""
-    stage.attach_confirmation_handler(
-        make_confirmation_handler(
-            session,
-            stage,
-            display_name=provider.spec.display_name,
-            budget_s=req.confirmation_timeout_s,
-            enabled=req.confirmation_handback,
-            poll_interval=poll_interval,
-            on_waiting=on_confirmation_waiting,
-            on_resumed=on_confirmation_resumed,
-        )
+    """Attach confirmation handler, run `provider.fetch`, detach handler, and merge download timings.
+
+    With `req.time_budget_s` set, a fetch that overruns is stopped and what it staged is kept: every
+    requested artifact it had not accounted for becomes incomplete. Waiting for a person does not
+    count, and the budget starts again afterwards, as the hosted window's saving limit does.
+    """
+    limit_s = _hard_limit_for(req.time_budget_s)
+    limit = asyncio.timeout(limit_s)
+
+    def _waiting(artifact_id: str, reason: str) -> None:
+        if limit_s is not None:
+            limit.reschedule(None)
+        if on_confirmation_waiting is not None:
+            on_confirmation_waiting(artifact_id, reason)
+
+    confirm = make_confirmation_handler(
+        session,
+        stage,
+        display_name=provider.spec.display_name,
+        budget_s=req.confirmation_timeout_s,
+        enabled=req.confirmation_handback,
+        poll_interval=poll_interval,
+        on_waiting=_waiting,
+        on_resumed=on_confirmation_resumed,
     )
+
+    async def _confirm(*args: Any, **kwargs: Any) -> ConfirmationOutcome:
+        try:
+            return await confirm(*args, **kwargs)
+        finally:
+            # However the wait ended, a provider that carries on is on the clock again.
+            if limit_s is not None and limit.when() is None:
+                limit.reschedule(asyncio.get_running_loop().time() + limit_s)
+
+    stage.attach_confirmation_handler(_confirm)
     t_dl = time.monotonic()
     try:
-        await provider.fetch(session, req, stage)
+        try:
+            async with limit:
+                await provider.fetch(session, req, stage)
+        except TimeoutError:
+            if not limit.expired():
+                raise  # the provider's own timeout
+        if limit.expired():
+            stage.note("runner.time_budget", f"stopped after {time.monotonic() - t_dl:.0f}s")
+            stage.truncate(req.artifacts, TIME_BUDGET_REASON)
     finally:
         stage.attach_confirmation_handler(None)
         timings["download"] = round(time.monotonic() - t_dl, 3)

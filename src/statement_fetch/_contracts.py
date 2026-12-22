@@ -627,9 +627,10 @@ class FetchRequest:
     include_gated_history: bool = False
     skip_existing: bool = False
     existing_keys: tuple[str, ...] = ()
-    # Seconds the runner gives `provider.fetch` before it stops the run and discards its files
-    # (the hosted sign-in window's saving limit). None means no limit. Providers that wait on a
-    # portal (for example for reports to generate) stop waiting in time to hand over what they have.
+    # Seconds the runner gives `provider.fetch`. A fetch that overruns by more than a short grace is
+    # stopped: its staged files are kept and unfinished artifacts are reported incomplete. None means
+    # no limit. Providers that wait on a portal (for example for reports to generate) should stop
+    # waiting in time to hand over what they have.
     time_budget_s: float | None = None
 
 

@@ -36,6 +36,7 @@ from ..api import (
     WebTarget,
     format_artifact_filename,
     is_allowed_post_login_url,
+    page_states_empty,
     resolve_auto_widen as _resolve_auto_widen,
     slugify_doc_part,
     subtract_months,
@@ -113,6 +114,10 @@ _DB_DISCOVER_ACCOUNTS_EXPR = r"""() => {
 
   return { accounts, cards };
 }"""
+
+_EMPTY_POSTBOX_PATTERN = (
+    r"\bkeine dokumente (?:vorhanden|gefunden|verfügbar)\b|\bno documents (?:available|found)\b|postfach ist leer"
+)
 
 _DB_LIST_POSTBOX_EXPR = r"""() => {
   const els = Array.from(document.querySelectorAll('cirrus-file-row'));
@@ -1050,7 +1055,7 @@ class DeutscheBankProvider:
                     stage.error(f"No Deutsche Bank accounts matched filter {acct_desc!r}.")
                     return
                 for art in account_artifacts:
-                    stage.skip(art, f"no_accounts_matched:{acct_desc}", exhausted=True)
+                    stage.skip(art, f"no_accounts_matched:{acct_desc}", exhausted=False)
 
         widen_offsets = (0, 3, 6, 12) if widen_enabled else (0,)
         used_names: set[str] = set()
@@ -1078,7 +1083,7 @@ class DeutscheBankProvider:
             acct_refs = [str(a.get("rel") or "").strip() for a in selected_accounts if str(a.get("rel") or "").strip()]
             for art in account_artifacts:
                 if acct_refs and art not in stage.coverage:
-                    art_ok = art not in stage._errored_artifacts and art not in stage._unexhausted_skips
+                    art_ok = stage.artifact_clean(art)
                     stage.record_coverage(
                         art,
                         covered_from=start_date.isoformat() if art_ok else "",
@@ -1089,7 +1094,14 @@ class DeutscheBankProvider:
 
         if want_card_csv:
             if not selected_cards:
-                stage.skip("card_csv", "no_credit_cards_found", exhausted=True)
+                # A rendered overview without a card item is evidence, unless an account was asked for by name.
+                overview_read = bool(all_accounts or all_cards)
+                named = any(t not in ("all", "default", "all-accounts", "*") for t in _normalize_account_tokens(req.accounts))
+                stage.skip(
+                    "card_csv",
+                    "no_credit_cards_found" if overview_read else "account_list_not_loaded",
+                    exhausted=overview_read and not all_cards and not named,
+                )
             for card in selected_cards:
                 await self._export_turnovers_for_item(
                     page,
@@ -1109,7 +1121,7 @@ class DeutscheBankProvider:
                 )
             card_refs = [str(c.get("rel") or "").strip() for c in selected_cards if str(c.get("rel") or "").strip()]
             if card_refs and "card_csv" not in stage.coverage:
-                card_ok = "card_csv" not in stage._errored_artifacts and "card_csv" not in stage._unexhausted_skips
+                card_ok = stage.artifact_clean("card_csv")
                 stage.record_coverage(
                     "card_csv",
                     covered_from=start_date.isoformat() if card_ok else "",
@@ -1134,6 +1146,7 @@ class DeutscheBankProvider:
                 and oldest_visible_date > start_date
                 and not self._last_postbox_exhausted
             )
+            list_read = bool(pb_rows) or await page_states_empty(page, _EMPTY_POSTBOX_PATTERN)
 
             acct_tokens = _normalize_account_tokens(req.accounts)
             filter_postbox = bool(acct_tokens) and not any(
@@ -1193,6 +1206,11 @@ class DeutscheBankProvider:
                         matched = [r for r in dated if r["date"] == latest_dt]
                     else:
                         matched = [candidates[0]]
+                if not matched and not list_read:
+                    stage.skip(art, "postbox_list_not_loaded", exhausted=False)
+                    stage.observe_artifact_complete(art, False)
+                    stage.record_coverage(art, exhausted=False, truncated_reason="postbox_list_not_loaded")
+                    continue
                 if not matched:
                     stage.skip(art, "no_matching_postbox_documents", exhausted=True)
                     if list_truncated and oldest_visible_date is not None:

@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.32.0] - 2026-12-22
+
+### Added
+- `page_states_empty`, `Stage.artifact_clean` and `Stage.truncate` for providers that need to tell an empty portal list from one that was not read.
+
+### Fixed
+- Report a list that never rendered as incomplete instead of "nothing new" with full coverage. A requested account that the portal did not list is incomplete too.
+- Enforce `FetchRequest.time_budget_s`: a fetch that overruns is stopped, its staged files are kept and unfinished artifacts are reported incomplete.
+
+### Upgrade
+- Action required: None. Runs that could not read a list now end as `partial`.
+- Rollback: Compatible with `2.31.1`.
+
 ## [2.31.1] - 2026-12-19
 
 ### Fixed

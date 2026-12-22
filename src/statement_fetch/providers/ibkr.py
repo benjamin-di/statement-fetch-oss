@@ -32,6 +32,7 @@ from ..api import (
     WebTarget,
     format_artifact_filename,
     is_allowed_post_login_url,
+    page_states_empty,
     validate_pdf,
     validate_zip,
 )
@@ -79,6 +80,7 @@ IBKR_ALLOWED_HOSTS: tuple[str, ...] = (
 IBKR_ARTIFACTS = ("tax-forms", "activity-statement-pdf", "activity-statement-annual-pdf")
 DEFAULT_IBKR_ARTIFACTS = ("tax-forms", "activity-statement-pdf")
 
+_NO_TAX_FORMS_PATTERN = r"\bno (?:tax )?(?:forms|documents|reports|statements)\b.{0,40}\b(?:available|found)\b"
 _ACCOUNT_ID_RE = re.compile(r"\b([UDFA]\d{6,10})\b")
 
 
@@ -107,6 +109,11 @@ def _tax_years_for_window(start_date: date, end_date: date) -> list[int]:
     """
     start_year = start_date.year - 1 if start_date.year == end_date.year else start_date.year
     return list(range(start_year, end_date.year + 1))
+
+
+def _tax_forms_may_be_unpublished(year: int, *, today: date | None = None) -> bool:
+    """True until mid-year after `year`: IBKR publishes its forms in Q1/Q2 of the following year."""
+    return (today or date.today()) < date(year + 1, 7, 1)
 
 
 def _reports_url_for_origin(current_url: str) -> str:
@@ -383,11 +390,9 @@ class IbkrProvider:
 
         years_to_check = _tax_years_for_window(req.period_start, req.period_end)
         had_error = False
+        none_stated = not available_years and await page_states_empty(page, _NO_TAX_FORMS_PATTERN)
         for yr in years_to_check:
             yr_str = str(yr)
-            if yr_str not in available_years:
-                stage.skip("tax-forms", f"year-unavailable:{yr_str}", exhausted=True)
-                continue
             dest_name = _ibkr_filename("tax-forms", yr_str, ".zip", rel=rel)
             if stage.skip_known_existing("tax-forms", dest_name):
                 continue
@@ -402,6 +407,13 @@ class IbkrProvider:
                 validator=validate_zip,
                 content_addressed=True,
             ) is not None:
+                continue
+            if not available_years and not none_stated:
+                stage.skip("tax-forms", f"year-list-not-loaded:{yr_str}", exhausted=False)
+                had_error = True
+                continue
+            if yr_str not in available_years:
+                stage.skip("tax-forms", f"year-unavailable:{yr_str}", exhausted=True)
                 continue
 
             selected = bool(
@@ -442,7 +454,20 @@ class IbkrProvider:
                 await page.sleep(0.3)
 
             if not dl_ready:
-                stage.skip("tax-forms", f"no-download-all:{yr_str}", exhausted=True)
+                # Forms for a year appear after it ends, so a year IBKR lists early may have none yet.
+                # For an older year the missing link means the panel was not read.
+                settled = await page.evaluate(
+                    """() => {
+                        const shown = (el) => Boolean(el && el.offsetParent !== null);
+                        return shown(document.querySelector('.panel-body.tax-forms'))
+                            && !shown(document.querySelector('.panel-body.tax-forms .fa-spinner'));
+                    }"""
+                ) is True
+                none_yet = settled and (
+                    _tax_forms_may_be_unpublished(yr) or await page_states_empty(page, _NO_TAX_FORMS_PATTERN)
+                )
+                stage.skip("tax-forms", f"no-download-all:{yr_str}", exhausted=none_yet)
+                had_error = had_error or not none_yet
                 continue
 
             try:
@@ -601,6 +626,10 @@ class IbkrProvider:
                     validator=validate_pdf,
                     content_addressed=False,
                 ) is not None:
+                    continue
+                if not available_opts:
+                    stage.skip(artifact_id, f"period-list-not-loaded:{period_tag}", exhausted=False)
+                    had_error = True
                     continue
                 if opt_val not in available_opts:
                     stage.skip(artifact_id, f"period-unavailable:{period_tag}", exhausted=True)

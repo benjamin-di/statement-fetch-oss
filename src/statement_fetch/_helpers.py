@@ -7,7 +7,7 @@ import unicodedata
 from datetime import date
 from urllib.parse import urlsplit
 
-from ._contracts import FetchRequest, allowed_document_url
+from ._contracts import FetchRequest, Page, SessionClosedError, allowed_document_url
 
 _ALLOWED_GENERIC_EXTS = frozenset({"csv", "pdf", "xls", "xlsx", "json", "xml", "zip"})
 _PERIOD_SAFE_RE = re.compile(r"^[0-9A-Za-z_to-]+$")
@@ -99,6 +99,39 @@ def subtract_months(d: date, months: int) -> date:
     m += 1
     day = min(d.day, calendar.monthrange(y, m)[1])
     return date(y, m, day)
+
+
+_PAGE_STATES_EMPTY_JS = """(pattern) => {
+  const re = new RegExp(pattern, 'i');
+  const texts = [];
+  const visit = (doc) => {
+    if (!doc || !doc.body) return;
+    texts.push(String(doc.body.innerText || ''));
+    for (const el of doc.querySelectorAll('frame, iframe')) {
+      const box = el.getBoundingClientRect();
+      if (!box.width || !box.height || getComputedStyle(el).visibility === 'hidden') continue;
+      try { visit(el.contentDocument); } catch (_) {}
+    }
+  };
+  visit(document);
+  return texts.some((t) => re.test(t.replace(/\\s+/g, ' ')));
+}"""
+
+
+async def page_states_empty(page: Page, pattern: str) -> bool:
+    """True when the page (or a same-origin frame) visibly says, per `pattern`, that it has no documents.
+
+    Use it after a list selector timed out, to tell a portal that says "nothing here" from a page that
+    was never read. Any failure to look counts as not stated.
+    `pattern` must name the documents and their absence ("no statements available"); wording such as
+    "no new messages" or "no permission" says nothing about the list.
+    """
+    try:
+        return await page.evaluate(_PAGE_STATES_EMPTY_JS, pattern) is True
+    except SessionClosedError:
+        raise
+    except Exception:
+        return False
 
 
 def resolve_auto_widen(req: FetchRequest) -> bool:

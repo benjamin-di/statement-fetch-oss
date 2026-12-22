@@ -1126,6 +1126,13 @@ class Stage:
         return None
 
     def skip(self, artifact_id: str, reason: str, *, exhausted: bool | None = None) -> None:
+        """Record that nothing was staged for `artifact_id`.
+
+        `exhausted=True` claims the portal was read and holds nothing more, which lets consumers mark
+        the period complete. Claim it only on evidence from the page: a list that rendered (any row,
+        even outside the period) or the portal's own "no documents" text. A selector that never
+        appeared proves nothing: pass `exhausted=False`.
+        """
         if self.spec is not None and artifact_id not in self.spec.artifact_map():
             raise ValueError(f"Undeclared artifact_id {artifact_id!r} for provider {self.spec.id!r}")
         self._skipped.append({"artifact": artifact_id, "reason": reason})
@@ -1146,6 +1153,22 @@ class Stage:
         else:
             self._has_global_error = True
         self._errors.append(message)
+
+    def artifact_clean(self, artifact_id: str) -> bool:
+        """True while no error and no incomplete (`exhausted=False`) skip was recorded for the artifact."""
+        return artifact_id not in self._errored_artifacts and artifact_id not in self._unexhausted_skips
+
+    def truncate(self, requested_artifacts: Iterable[str], reason: str) -> None:
+        """Close an interrupted run: artifacts without recorded coverage become incomplete.
+
+        Staged files stay deliverable. Coverage bounds stay blank because the provider never said how
+        far it got, so the next run asks for the whole window again.
+        """
+        for artifact_id in requested_artifacts:
+            if artifact_id in self._coverage:
+                continue
+            self.skip(artifact_id, reason, exhausted=False)
+            self.record_coverage(artifact_id, exhausted=False, truncated_reason=reason)
 
     def _apply_coverage_poisoning(self) -> None:
         """Monotonically clamp errored and unexhausted-skip coverage entries to exhausted=False."""

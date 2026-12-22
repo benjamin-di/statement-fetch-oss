@@ -939,6 +939,7 @@ def test_pre_public_v1_audit_regressions(tmp_path: Path, monkeypatch, capsys):
         async def close(self) -> None:
             await asyncio.sleep(60)
 
+    monkeypatch.setitem(_playwright._run_shielded_cleanup.__kwdefaults__, "timeout_s", 0.3)
     ph2 = _playwright.PlaywrightHost()
     ph2._ctx = _HangingCtx()
     ph2._dl_dir = dl_leak_dir

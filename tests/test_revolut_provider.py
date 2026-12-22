@@ -481,7 +481,7 @@ def test_revolut_records_diagnostic_notes_and_specific_skip_reasons(tmp_path: Pa
     )
 
     for mode, expected_reason in (
-        ("item_missing", "empty:item-missing"),
+        ("item_missing", "item-missing"),
         ("empty_marker", "empty:no-activity"),
         ("generate_disabled", "empty:generate-disabled"),
     ):
@@ -497,6 +497,8 @@ def test_revolut_records_diagnostic_notes_and_specific_skip_reasons(tmp_path: Pa
         asyncio.run(prov.fetch(sess, req, stage))
 
         assert stage.skipped == ({"artifact": "crypto-csv", "reason": expected_reason},)
+        # A missing menu entry is not proof of an empty hub.
+        assert stage.coverage["crypto-csv"]["exhausted"] is (mode != "item_missing")
         actions = [s["action"] for s in rec.to_dict(include_steps=True).get("steps", [])]
         assert "revolut.artifact" in actions
         assert "revolut.open_hub" in actions

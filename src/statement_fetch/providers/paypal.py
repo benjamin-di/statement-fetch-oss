@@ -666,7 +666,7 @@ class PaypalProvider:
         except (TypeError, ValueError):
             budget = DEFAULT_REPORT_WAIT_S
         if req.time_budget_s is not None:
-            # The hosted window stops the run (and drops its files) at its limit; stop waiting first.
+            # The runner stops the run soon after its budget; stop waiting first to download what is ready.
             budget = min(budget, max(0.0, float(req.time_budget_s)))
         return budget
 
