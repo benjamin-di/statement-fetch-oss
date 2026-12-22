@@ -76,7 +76,6 @@ _EMPTY_HUB_MARKERS = (
     "no results found",
     "no relevant transactions",
     "nothing to export",
-    "not available",
     "no activity",
     "you don't have any",
     "no accounts available",
@@ -91,6 +90,8 @@ _PICKER_BURST_MAX = 10
 _PICKER_BURST_INTERVAL_MS = 100
 # The hub opened but the statement entry was not on screen: renamed or not rendered, not empty.
 _ITEM_MISSING = "item-missing"
+# "Generate" was disabled on a screen that was still loading or showed an error.
+_GENERATE_NOT_READY = "generate-not-ready"
 _STRUCTURAL_EMPTY_REASONS = frozenset({"empty:hub-not-active", "empty:no-activity"})
 _CURRENCIES_RE = re.compile(r"^[A-Za-z]{3}$")
 _SAFE_SLUG_RE = re.compile(r"[^a-z0-9-]+")
@@ -496,6 +497,11 @@ def _is_generate_disabled(snap: str) -> bool:
     return False
 
 
+def _is_loading(snap: str) -> bool:
+    low = (snap or "").lower()
+    return "loading" in low or "progressbar" in low or "try again" in low
+
+
 def _snapshot_contains_any(snap: str, needles: tuple[str, ...]) -> bool:
     return any(n in snap for n in needles)
 
@@ -797,6 +803,15 @@ class RevolutProvider:
         if _snapshot_contains_any(snap, _LOGIN_BLOCKERS):
             raise RuntimeError("Revolut session re-locked during fetch (passcode screen detected)")
         return snap
+
+    async def _generate_stays_disabled(self, session: AndroidDevice) -> bool:
+        """True when "Generate" is still disabled on a second look at a screen that finished loading.
+
+        Revolut shows an inactive product this way, with its CSV and PDF tabs and nothing to generate.
+        """
+        await session.sleep(1.5)
+        snap = await session.snapshot()
+        return _is_generate_disabled(snap) and not _is_loading(snap)
 
     async def _open_hub_item(
         self,
@@ -1226,9 +1241,10 @@ class RevolutProvider:
                 stage.note("revolut.generate", f"artifact={meta.artifact_id} status=empty_marker marker={marker!r}")
             return None, "empty:no-activity"
         if _is_generate_disabled(snap):
+            settled = await self._generate_stays_disabled(session)
             if stage is not None:
-                stage.note("revolut.generate", f"artifact={meta.artifact_id} status=generate_disabled")
-            return None, "empty:generate-disabled"
+                stage.note("revolut.generate", f"artifact={meta.artifact_id} status=generate_disabled settled={settled}")
+            return None, "empty:generate-disabled" if settled else _GENERATE_NOT_READY
 
         pulled = await self._pull_with_sharesheet(
             session,
@@ -1296,9 +1312,10 @@ class RevolutProvider:
                 stage.note("revolut.generate", f"artifact={meta.artifact_id} status=empty_marker marker={marker!r}")
             return None, "empty:no-activity"
         if not _has_period_controls(snap) and _is_generate_disabled(snap):
+            settled = await self._generate_stays_disabled(session)
             if stage is not None:
-                stage.note("revolut.generate", f"artifact={meta.artifact_id} status=generate_disabled")
-            return None, "empty:generate-disabled"
+                stage.note("revolut.generate", f"artifact={meta.artifact_id} status=generate_disabled settled={settled}")
+            return None, "empty:generate-disabled" if settled else _GENERATE_NOT_READY
 
         fmt_label = "CSV" if meta.fmt == "csv" else "PDF"
         await session.tap(_q("text", fmt_label))
@@ -1315,9 +1332,10 @@ class RevolutProvider:
                 stage.note("revolut.generate", f"artifact={meta.artifact_id} status=empty_marker marker={marker!r}")
             return None, "empty:no-activity"
         if _is_generate_disabled(snap):
+            settled = await self._generate_stays_disabled(session)
             if stage is not None:
-                stage.note("revolut.generate", f"artifact={meta.artifact_id} status=generate_disabled")
-            return None, "empty:generate-disabled"
+                stage.note("revolut.generate", f"artifact={meta.artifact_id} status=generate_disabled settled={settled}")
+            return None, "empty:generate-disabled" if settled else _GENERATE_NOT_READY
         gen_sel = (
             _q("id", "com.revolut.revolut:id/goToButton")
             if "com.revolut.revolut:id/goToButton" in snap
@@ -1355,9 +1373,10 @@ class RevolutProvider:
                 stage.note("revolut.generate", f"artifact=statement-of-fees status=empty_marker marker={marker!r}")
             return None, "empty:no-activity"
         if _is_generate_disabled(snap):
+            settled = await self._generate_stays_disabled(session)
             if stage is not None:
-                stage.note("revolut.generate", "artifact=statement-of-fees status=generate_disabled")
-            return None, "empty:generate-disabled"
+                stage.note("revolut.generate", f"artifact=statement-of-fees status=generate_disabled settled={settled}")
+            return None, "empty:generate-disabled" if settled else _GENERATE_NOT_READY
         gen_sel = (
             _q("id", "com.revolut.revolut:id/largeActionButton")
             if "com.revolut.revolut:id/largeActionButton" in snap
@@ -1732,6 +1751,11 @@ class RevolutProvider:
                         continue
                     stage.add_timing(f"dl.{aid}", time.monotonic() - t0)
 
+                    if pulled is None and export_skip == _GENERATE_NOT_READY:
+                        stage.skip(aid, export_skip, exhausted=False)
+                        failed_aids.add(aid)
+                        current_screen = None
+                        continue
                     if pulled is None:
                         stage.skip(aid, export_skip or "empty:no-activity")
                         completed_chunks[aid].append((chunk_start, chunk_end))

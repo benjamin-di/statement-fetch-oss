@@ -316,6 +316,11 @@ def _db_rel_matches_token(rel: str, tok: str) -> bool:
     return False
 
 
+def _turnover_floor(end_date: date) -> date:
+    """Earliest start the turnover export accepts."""
+    return end_date - timedelta(days=180)
+
+
 def _normalize_account_tokens(accounts_filter: tuple[str, ...] | list[str] | str) -> list[str]:
     if isinstance(accounts_filter, str):
         return [t.strip().lower() for t in accounts_filter.split(",") if t.strip()]
@@ -741,7 +746,7 @@ class DeutscheBankProvider:
         kind_slug = "card-turnovers" if use_card_naming else slugify_doc_part(f"{product_name}-{currency}")
         staged_ok = False
 
-        min_turnover_start = end_date - timedelta(days=180)
+        min_turnover_start = _turnover_floor(end_date)
         seen_starts: set[date] = set()
         effective_steps: list[tuple[int, date]] = []
         for months_back in offsets:
@@ -1029,6 +1034,16 @@ class DeutscheBankProvider:
         selected_cards: list[dict[str, object]] = []
         if account_artifacts or want_card_csv:
             all_accounts, all_cards = await self._discover_accounts(page)
+            if want_card_csv and all_accounts and not all_cards:
+                # Discovery stops at the first account row; card rows can render after it.
+                try:
+                    await page.wait_for_selector('[data-test="credit-card-item"]', timeout_ms=5_000)
+                except SessionClosedError:
+                    raise
+                except Exception:
+                    pass
+                else:
+                    all_accounts, all_cards = await self._discover_accounts(page)
             for acct in all_accounts:
                 p_low = str(acct.get("productName") or "").lower()
                 a_kind = (
@@ -1086,7 +1101,7 @@ class DeutscheBankProvider:
                     art_ok = stage.artifact_clean(art)
                     stage.record_coverage(
                         art,
-                        covered_from=start_date.isoformat() if art_ok else "",
+                        covered_from=max(start_date, _turnover_floor(end_date)).isoformat() if art_ok else "",
                         covered_to=end_date.isoformat() if art_ok else "",
                         exhausted=art_ok,
                         account_refs=acct_refs,
@@ -1124,7 +1139,7 @@ class DeutscheBankProvider:
                 card_ok = stage.artifact_clean("card_csv")
                 stage.record_coverage(
                     "card_csv",
-                    covered_from=start_date.isoformat() if card_ok else "",
+                    covered_from=max(start_date, _turnover_floor(end_date)).isoformat() if card_ok else "",
                     covered_to=end_date.isoformat() if card_ok else "",
                     exhausted=card_ok,
                     account_refs=card_refs,

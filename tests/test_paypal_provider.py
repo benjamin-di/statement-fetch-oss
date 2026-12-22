@@ -361,8 +361,9 @@ def test_paypal_leaves_slow_reports_for_the_next_run(tmp_path: Path) -> None:
 def test_paypal_skips_the_month_in_progress_and_months_already_held(tmp_path: Path) -> None:
     page = _FakePaypalPage()
     stage, status, _ = _run(tmp_path, page, start=date(2099, 12, 1), end=date(2099, 12, 9), today=date(2099, 12, 9))
-    assert status == "empty" and page.created == []
-    assert {s["reason"] for s in stage.skipped} == {"filtered_out:no-complete-month"}
+    # Nothing was checked, so the month stays open instead of counting as complete.
+    assert status == "partial" and page.created == []
+    assert {s["reason"] for s in stage.skipped} == {"not-issued:current-month"}
 
     page2 = _FakePaypalPage()
     stage2, status2, _ = _run(

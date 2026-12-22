@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import calendar
+import contextlib
 import re
 import unicodedata
 from datetime import date
 from urllib.parse import urlsplit
 
+from ._diagnostics import redact_text
 from ._contracts import FetchRequest, Page, SessionClosedError, allowed_document_url
 
 _ALLOWED_GENERIC_EXTS = frozenset({"csv", "pdf", "xls", "xlsx", "json", "xml", "zip"})
@@ -118,20 +120,45 @@ _PAGE_STATES_EMPTY_JS = """(pattern) => {
 }"""
 
 
-async def page_states_empty(page: Page, pattern: str) -> bool:
-    """True when the page (or a same-origin frame) visibly says, per `pattern`, that it has no documents.
+# Short lines that say "no" or "sorry": the wording a pattern may be missing.
+_UNREAD_HINT_JS = """() => {
+  const lines = String((document.body && document.body.innerText) || '').split(/[\\n.!]+/);
+  const re = /(^|\\s)(no|not|none|unable|cannot|sorry|keine?|nicht|não|nenhum[a]?|sem)(\\s|$)/i;
+  return lines.map((t) => t.replace(/\\s+/g, ' ').trim())
+    .filter((t) => t.length >= 6 && t.length <= 90 && re.test(t))
+    .slice(0, 3);
+}"""
 
-    Use it after a list selector timed out, to tell a portal that says "nothing here" from a page that
-    was never read. Any failure to look counts as not stated.
-    `pattern` must name the documents and their absence ("no statements available"); wording such as
-    "no new messages" or "no permission" says nothing about the list.
-    """
+
+async def page_says(page: Page, pattern: str) -> bool:
+    """`page_states_empty` without the diagnostic note, for use while still waiting."""
     try:
         return await page.evaluate(_PAGE_STATES_EMPTY_JS, pattern) is True
     except SessionClosedError:
         raise
     except Exception:
         return False
+
+
+async def page_states_empty(page: Page, pattern: str) -> bool:
+    """True when the page (or a same-origin frame) visibly says, per `pattern`, that it has no documents.
+
+    Use it after a list selector timed out, to tell a portal that says "nothing here" from a page that
+    was never read. Any failure to look counts as not stated.
+    `pattern` must name the documents and their absence ("no statements available"); wording such as
+    "no new messages" or "no permission" says nothing about the list. When nothing matches, the run's
+    diagnostics keep up to three short "no ..." lines from the page, without digits, so that a wording
+    this pattern does not know can be added.
+    """
+    if await page_says(page, pattern):
+        return True
+    note = getattr(page, "note_step", None)
+    if callable(note):
+        with contextlib.suppress(Exception):
+            lines = await page.evaluate(_UNREAD_HINT_JS)
+            if isinstance(lines, list) and lines:
+                note("page.unread", " | ".join(re.sub(r"\d", "#", redact_text(str(line))) for line in lines[:3]))
+    return False
 
 
 def resolve_auto_widen(req: FetchRequest) -> bool:

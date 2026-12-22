@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.32.1] - 2026-12-22
+
+### Fixed
+- Coverage names only the days an export can reach, and a month that has not ended stays open.
+- A product screen that is still loading, or shows an error, is incomplete instead of empty.
+- An unread page leaves up to three short "no ..." lines, redacted and without digits, in the run's diagnostics.
+
+### Upgrade
+- Action required: None.
+- Rollback: Compatible with `2.32.0`.
+
 ## [2.32.0] - 2026-12-22
 
 ### Added

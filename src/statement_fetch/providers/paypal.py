@@ -832,8 +832,11 @@ class PaypalProvider:
                     covered_from=months[0].first_day.isoformat(),
                     covered_to=months[-1].last_day.isoformat(),
                 )
-            if not accounted:
-                # No calendar month in the range has ended yet.
+            if not months:
+                # No calendar month in the range has ended yet, so there was nothing to check.
+                stage.skip(art_id, "not-issued:current-month", exhausted=False)
+                stage.record_coverage(art_id, exhausted=False, truncated_reason="not_issued")
+            elif not accounted:
                 stage.skip(art_id, "filtered_out:no-complete-month", exhausted=True)
 
     async def logoff(self, page: Page) -> None:

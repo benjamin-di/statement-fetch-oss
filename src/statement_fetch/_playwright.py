@@ -343,6 +343,11 @@ class NativePage:
     def _get_diagnostics(self) -> DiagnosticRecorder | None:
         return self._diagnostics
 
+    def note_step(self, action: str, detail: str = "") -> None:
+        """Keep a redacted milestone in the run's diagnostics."""
+        if self._diagnostics is not None:
+            self._diagnostics.record_milestone(action, detail=detail)
+
     def _sync_url(self) -> None:
         if self._diagnostics is not None:
             raw_url = str(getattr(self._page, "url", "") or "")

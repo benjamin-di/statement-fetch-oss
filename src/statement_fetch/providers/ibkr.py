@@ -606,6 +606,11 @@ class IbkrProvider:
         option_pattern: str,
         targets: list[tuple[str, str]],  # (option_value, period_tag)
     ) -> None:
+        if not targets:
+            # No period in the range has ended yet, so there was nothing to check.
+            stage.skip(artifact_id, "not-issued:current-period", exhausted=False)
+            stage.record_coverage(artifact_id, exhausted=False, truncated_reason="not_issued")
+            return
         await self._switch_tab(page, "Statements")
         await self._open_activity_modal(page)
         had_error = False
