@@ -81,6 +81,7 @@ IBKR_ARTIFACTS = ("tax-forms", "activity-statement-pdf", "activity-statement-ann
 DEFAULT_IBKR_ARTIFACTS = ("tax-forms", "activity-statement-pdf")
 
 _NO_TAX_FORMS_PATTERN = r"\bno (?:tax )?(?:forms|documents|reports|statements)\b.{0,40}\b(?:available|found)\b"
+_TAX_PANEL = ".panel-body.tax-forms"
 _ACCOUNT_ID_RE = re.compile(r"\b([UDFA]\d{6,10})\b")
 
 
@@ -390,7 +391,9 @@ class IbkrProvider:
 
         years_to_check = _tax_years_for_window(req.period_start, req.period_end)
         had_error = False
-        none_stated = not available_years and await page_states_empty(page, _NO_TAX_FORMS_PATTERN)
+        none_stated = not available_years and await page_states_empty(
+            page, _NO_TAX_FORMS_PATTERN, within=_TAX_PANEL
+        )
         for yr in years_to_check:
             yr_str = str(yr)
             dest_name = _ibkr_filename("tax-forms", yr_str, ".zip", rel=rel)
@@ -464,7 +467,7 @@ class IbkrProvider:
                     }"""
                 ) is True
                 none_yet = settled and (
-                    _tax_forms_may_be_unpublished(yr) or await page_states_empty(page, _NO_TAX_FORMS_PATTERN)
+                    _tax_forms_may_be_unpublished(yr) or await page_states_empty(page, _NO_TAX_FORMS_PATTERN, within=_TAX_PANEL)
                 )
                 stage.skip("tax-forms", f"no-download-all:{yr_str}", exhausted=none_yet)
                 had_error = had_error or not none_yet

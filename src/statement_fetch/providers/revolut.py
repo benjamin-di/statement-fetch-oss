@@ -33,6 +33,7 @@ from ..api import (
     ProviderSpec,
     Stage,
     sanitize_filename,
+    text_states_empty,
     validate_csv,
     validate_pdf,
 )
@@ -77,7 +78,11 @@ _EMPTY_HUB_MARKERS = (
     "no relevant transactions",
     "nothing to export",
     "no activity",
-    "you don't have any",
+    "you don't have any transactions",
+    "you don't have any statements",
+    "you don't have any documents",
+    "you don't have any activity",
+    "you don't have any accounts",
     "no accounts available",
 )
 
@@ -475,9 +480,13 @@ def _month_label(dt: date) -> str:
 
 
 def _find_empty_marker(snap: str) -> str | None:
-    low = (snap or "").lower()
+    # Snapshot lines look like `@e48 [text] "There are no transactions"`; only the shown text counts.
+    shown = "\n".join(
+        "\n".join(re.findall(r'"([^"]*)"', line)) or re.sub(r"^\s*(?:-\s*)?(?:@\w+\s*)?(?:\[[^\]]*\]\s*)*", "", line)
+        for line in (snap or "").splitlines() if line.strip()
+    )
     for marker in _EMPTY_HUB_MARKERS:
-        if marker in low:
+        if text_states_empty(shown, rf"\b{re.escape(marker)}\b"):
             return marker
     return None
 

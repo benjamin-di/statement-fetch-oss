@@ -295,12 +295,13 @@ def test_ibkr_portal_shell_without_a_valid_session_is_not_logged_in(tmp_path: Pa
 def test_ibkr_missing_tax_year_list_needs_a_stated_reason(tmp_path: Path, monkeypatch, stated: bool, status: str) -> None:
     from types import SimpleNamespace
 
+    from statement_fetch._helpers import _VISIBLE_TEXTS_JS
     from statement_fetch.providers import ibkr
 
     class _NoYears(_FakeIbkrPage):
         async def evaluate(self, expression: str, arg: Any = None, *, timeout_s: float = 60.0) -> Any:
-            if arg == ibkr._NO_TAX_FORMS_PATTERN:
-                return stated
+            if expression == _VISIBLE_TEXTS_JS:
+                return ["No tax forms are available"] if stated else ["Tax forms"]
             return await super().evaluate(expression, arg, timeout_s=timeout_s)
 
     ticks = iter(range(0, 100_000, 5))

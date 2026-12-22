@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.33.0] - 2026-12-23
+
+### Added
+- `text_states_empty` judges whether visible text says only that there are no documents. `page_states_empty` takes `within` to look at one panel.
+
+### Fixed
+- A page that says "no documents available" because it is down, still loading or talking about another list is incomplete instead of empty. An unknown wording is incomplete too.
+
+### Upgrade
+- Action required: None.
+- Rollback: Compatible with `2.32.1`.
+
 ## [2.32.1] - 2026-12-22
 
 ### Fixed
