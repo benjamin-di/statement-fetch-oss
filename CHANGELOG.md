@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.33.3] - 2026-12-26
+
+### Fixed
+- Maintenance release. The public package has no functional change.
+
+### Upgrade
+- Action required: None.
+- Rollback: Compatible with `2.33.2`.
+
 ## [2.33.2] - 2026-12-26
 
 ### Fixed
