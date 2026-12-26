@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.38.0] - 2026-12-27
+
+### Added
+- Try one artifact type for the latest requested month with --pilot. Rotate through a fixed range with --batch-months and an output directory.
+- Check saved files offline with verify. Generate a separate support report containing only counts and fixed codes.
+- See provider limits before signing in and recovery suggestions after a collection.
+
+### Upgrade
+- Action required: none.
+- Rollback: Compatible with 2.37.0. Remove the new command options before retrying on the previous version. Local receipts remain available and the previous version ignores batch progress.
+
 ## [2.37.0] - 2026-12-27
 
 ### Added

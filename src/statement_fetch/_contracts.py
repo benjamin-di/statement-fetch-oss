@@ -661,6 +661,8 @@ class Artifact:
     mask: str = ""
     product: str = ""
     facts_missing: tuple[str, ...] = ()
+    reused: bool = field(default=False, compare=False)
+    restricted: bool = False
 
     def to_manifest_dict(self) -> dict[str, Any]:
         """Serialize artifact metadata using a portable path relative to `manifest.json`.
@@ -695,6 +697,10 @@ class Artifact:
             val = getattr(self, key)
             if val:
                 out[key] = val
+        if self.reused:
+            out["reused"] = True
+        if self.restricted:
+            out["restricted"] = True
         if self.facts_missing:
             out["facts_missing"] = list(self.facts_missing)
         if self.content_addressed is not None:

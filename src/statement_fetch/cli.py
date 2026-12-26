@@ -12,7 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, api
+from ._archive import verify_archive
+from ._batches import select_window
 from ._diagnostics import configure_logging
+from ._summary import collection_summary, support_report
 from ._playwright import check_playwright_available
 from ._validators import inspect_generic_file
 from .providers.example_bank import ExampleBankProvider
@@ -245,9 +248,66 @@ def run_inspect(paths: list[Path], *, json_output: bool = False) -> int:
     return rc
 
 
+def _capabilities(spec: api.ProviderSpec) -> dict[str, Any]:
+    limitations = ["A pilot limits the requested month and artifact type. Portals can return multiple files."]
+    if not spec.supports_accounts:
+        limitations.append("No account filter is available.")
+    if any(a.gate for a in spec.artifacts):
+        limitations.append("Some history requires explicit opt-in.")
+    if spec.id == "example-bank":
+        limitations.append("Demo data only.")
+    elif spec.id == "ibkr":
+        limitations.append("Monthly activity reports require completed months.")
+    elif spec.id == "paypal":
+        limitations.append("Report periods depend on the reporting time zone.")
+    elif spec.id == "deutsche-bank":
+        limitations.append("Undated postbox rows can leave a listing incomplete.")
+    return {
+        "formats": sorted({a.format for a in spec.artifacts if a.format}),
+        "account_filter": spec.supports_accounts,
+        "verification": "synthetic" if spec.id == "example-bank" else "live_unverified",
+        "limitations": limitations,
+    }
+
+
+def _offline(args: argparse.Namespace) -> int:
+    try:
+        if args.command == "support":
+            if args.path.is_symlink():
+                raise ValueError
+            path = args.path / "manifest.json" if args.path.is_dir() else args.path
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
+                raise ValueError
+            payload = json.loads(path.read_bytes())
+            if not isinstance(payload, dict):
+                raise ValueError
+            fetch_error = payload.get("command") == "fetch" and isinstance(payload.get("error"), str)
+            if not fetch_error and not isinstance(payload.get("artifacts", payload.get("files")), list):
+                raise ValueError
+            _emit_json(support_report(payload))
+            return api.EXIT_OK
+        report = verify_archive(args.path)
+    except (OSError, ValueError, RecursionError):
+        return _emit_error(
+            args.command, "Cannot read a compatible local report or archive.",
+            json_output=args.json_output, exit_code=api.EXIT_ERROR,
+        )
+    rc = api.EXIT_OK if report["ok"] else api.EXIT_PARTIAL
+    if args.json_output:
+        _emit_json({"command": "verify", "schema_version": _CLI_SCHEMA_VERSION, "exit_code": rc, **report})
+    else:
+        print(f"Checked {len(report['files'])} files using {report['source']}")
+        for row in report["files"]:
+            print(f"  {row['status']:<12} {row['name']}")
+        if not report["ok"]:
+            print("Preserve the originals and retry affected periods in a fresh output directory.")
+    return rc
+
+
 def run_providers(*, json_output: bool = False, registry: api.PluginRegistry | None = None) -> int:
     try:
         reg = registry if registry is not None else get_plugin_registry()
+        capabilities: dict[str, dict[str, Any]] = {}
         all_ids = reg.list_provider_ids()
     except Exception as exc:
         return _emit_error("providers", str(exc), json_output=json_output, exit_code=api.EXIT_ERROR)
@@ -257,6 +317,7 @@ def run_providers(*, json_output: bool = False, registry: api.PluginRegistry | N
     for pid in all_ids:
         try:
             prov = reg.get_provider(pid)
+            capabilities[pid] = _capabilities(prov.spec)
             entries.append(prov.spec.to_dict())
         except Exception as exc:
             err_msg = str(exc) or exc.__class__.__name__
@@ -284,6 +345,7 @@ def run_providers(*, json_output: bool = False, registry: api.PluginRegistry | N
             "status": "ok" if ok else "error",
             "exit_code": rc,
             "providers": entries,
+            "capabilities": capabilities,
         }
         if errors:
             payload["errors"] = errors
@@ -296,6 +358,8 @@ def run_providers(*, json_output: bool = False, registry: api.PluginRegistry | N
                 arts = ",".join(a["id"] for a in e.get("artifacts", [])) or "-"
                 target_label = e.get("display_label") or e.get("login_url") or ""
                 print(f"{e['id']:<14} artifacts={arts:<15} {target_label}")
+                caps = capabilities[e["id"]]
+                print(f"  {caps['verification']}  {' '.join(caps['limitations'])}")
     return rc
 
 
@@ -332,6 +396,24 @@ def _run_fetch(args: argparse.Namespace, *, registry: api.PluginRegistry | None 
             getattr(args, "existing_keys", "") or "",
             getattr(args, "existing_keys_file", None),
         )
+        selection = None
+        if args.pilot or args.batch_months is not None:
+            requested_arts = resolved_arts
+            if args.pilot:
+                if (raw_arts_list and len(resolved_arts) > 1) or args.include_gated_history:
+                    raise ValueError("--pilot accepts one artifact and excludes gated history.")
+                resolved_arts = resolved_arts[:1]
+            original = start_d, end_d
+            start_d, end_d = select_window(
+                *original, pilot=args.pilot, batch_months=args.batch_months, root=args.output_dir,
+                provider=spec.id, artifacts=resolved_arts, accounts=raw_accts, advance=False,
+            )
+            selection = {
+                "mode": "pilot" if args.pilot else "batch",
+                "requested_from": original[0].isoformat(), "requested_to": original[1].isoformat(),
+                "limited": original != (start_d, end_d) or requested_arts != resolved_arts,
+            }
+            explicit = True
         req = api.FetchRequest(
             period_start=start_d,
             period_end=end_d,
@@ -368,6 +450,11 @@ def _run_fetch(args: argparse.Namespace, *, registry: api.PluginRegistry | None 
             resolved_sink_obj = reg.get_sink(sink_id)
             sink_cfg = _parse_sink_opts(args)
             resolved_sink_obj.validate_config(sink_cfg)
+        if args.batch_months is not None and not args.dry_run:
+            select_window(
+                *original, expected=(start_d, end_d), pilot=False, batch_months=args.batch_months, root=args.output_dir,
+                provider=spec.id, artifacts=resolved_arts, accounts=raw_accts, advance=True,
+            )
     except ValueError as exc:
         return _emit_error(
             "fetch", str(exc), json_output=args.json_output, exit_code=api.EXIT_USAGE, status="usage_error", extra={"provider": spec.id}
@@ -393,6 +480,8 @@ def _run_fetch(args: argparse.Namespace, *, registry: api.PluginRegistry | None 
             "accounts": list(raw_accts),
             "options": opts,
         }
+        if selection:
+            plan["selection"] = selection
         if isinstance(target, api.WebTarget):
             plan["login_url"] = target.login_url
             plan["allowed_hosts"] = list(target.allowed_hosts)
@@ -546,11 +635,21 @@ def _run_fetch(args: argparse.Namespace, *, registry: api.PluginRegistry | None 
     }
     if sink_payload is not None:
         payload["sink"] = sink_payload
+    if selection:
+        payload["selection"] = selection
+    summary = collection_summary(payload)
+    payload["summary"] = summary
 
     if args.json_output:
         _emit_json(payload)
     elif not args.quiet:
         print(f"[{spec.id}] status={result.status} files={len(result.artifacts)} stage={reported_stage}")
+        if selection:
+            print(f"  {selection['mode']} {start_d} to {end_d}  {','.join(resolved_arts)}")
+        print(f"  already held={summary['already_held']} incomplete={summary['incomplete_coverage']} "
+              f"restricted PDFs={summary['restricted_pdfs']}")
+        for step in summary["next_steps"]:
+            print(f"  {step}")
         for err in result.errors:
             print(f"  ERROR: {err}", file=sys.stderr)
         if sink_payload is not None:
@@ -800,6 +899,8 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
 
     ft = sub.add_parser("fetch", help="Fetch statements from an automated provider (e.g. example-bank).")
     ft.add_argument("provider", help="Provider id (see `statement-fetch providers`).")
+    ft.add_argument("--pilot", action="store_true", help="Try one artifact type in the last requested month.")
+    ft.add_argument("--batch-months", type=int, help="Rotate through N-month windows on repeated runs with --output-dir.")
     ft.add_argument("--month", default="", help="Target close month YYYY-MM (default: previous calendar month).")
     ft.add_argument("--from", dest="date_from", default="", help="Filter start date (YYYY-MM-DD or DD/MM/YYYY).")
     ft.add_argument("--to", dest="date_to", default="", help="Filter end date (YYYY-MM-DD or DD/MM/YYYY; default: today).")
@@ -905,6 +1006,13 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     hs.add_argument("--url", default="chrome://extensions/", help="Initial URL to open when supported by the host (default: chrome://extensions/).")
     hs.add_argument("--json", dest="json_output", action="store_true")
 
+    for command, help_text in (
+        ("verify", "Check a local output directory against its receipts without signing in."),
+        ("support", "Print shareable counts and reason codes from a manifest or saved fetch JSON."),
+    ):
+        offline = sub.add_parser(command, help=help_text)
+        offline.add_argument("path", type=Path)
+        offline.add_argument("--json", dest="json_output", action="store_true")
     insp = sub.add_parser("inspect", help="Validate and preview local statement files.")
     insp.add_argument("files", nargs="+", type=Path, metavar="FILE")
     insp.add_argument("--json", dest="json_output", action="store_true")
@@ -981,6 +1089,8 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             return _emit_error("host-setup", str(exc), json_output=args.json_output, exit_code=api.EXIT_USAGE, status="usage_error")
         return run_host_setup(host_id=args.host, host_opts=host_cfg, url=args.url, json_output=args.json_output)
+    if args.command in {"verify", "support"}:
+        return _offline(args)
     if args.command == "inspect":
         return run_inspect(args.files, json_output=args.json_output)
     if args.command == "providers":

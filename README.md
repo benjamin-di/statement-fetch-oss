@@ -116,6 +116,42 @@ With `--local-only`, nothing is uploaded. Look for `"verified": 2` and `"errors"
 This confirms that the files match the manifest. It cannot establish who issued
 the documents or whether a portal returned every expected statement.
 
+## Check a collection and recover
+
+Use `statement-fetch providers --json` before signing in. The capabilities
+section lists declared formats, account filters and known limits. A provider
+marked `live_unverified` has no live verification claim in the catalog.
+
+For a pilot, add `--pilot` to a fetch command. It selects the last calendar
+month in the request and the first default artifact type. Use `--artifacts`
+to choose one type. Multiple accounts or documents may match. A pilot makes
+no claim about earlier months or other artifact types.
+
+```bash
+statement-fetch fetch example-bank --from 2026-01-01 --to 2026-11-30 --pilot --dry-run
+statement-fetch verify ./demo-statements --json
+statement-fetch support ./demo-statements/manifest.json --json
+```
+
+To work through a long range, repeat the same command with fixed dates,
+`--output-dir`, `--skip-existing` and `--batch-months 1`. Each attempt
+advances to the previous month even if sign-in or a download fails. After
+the oldest month, the next attempt starts again at the newest. A dry run
+previews the next window without advancing it. Coverage and exit status
+describe the selected window only. To retry one month immediately, use
+`--month` without batching.
+
+The fetch summary counts staged files, including reused files, and
+lists recovery steps. Keep the hidden receipt index with your downloads.
+The manifest lists only files from the current run. Offline verification
+checks receipt digests and available format checks, falling back to the
+last manifest for older archives. A restricted PDF or a digest-only result
+has limited validation. Preserve changed originals and retry in a new folder.
+
+Only the support report is intended for sharing. It contains counts and
+fixed reason codes. Keep manifests, verification results, raw fetch JSON,
+debug files and local state private.
+
 ## Check a PDF
 
 Run `statement-fetch inspect file.pdf --json` locally. The standard installation
