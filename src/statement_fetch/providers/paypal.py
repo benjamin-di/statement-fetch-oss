@@ -37,7 +37,6 @@ from ..api import (
     WebTarget,
     format_artifact_filename,
     is_allowed_post_login_url,
-    load_manifest,
     sha256_file,
     validate_csv,
     validate_pdf,
@@ -490,29 +489,6 @@ def _unheld_months(
     return wanted
 
 
-def _previous_reports(stage: Stage) -> dict[str, dict[str, Any]]:
-    receipt = stage.root / "manifest.json"
-    if receipt.is_symlink():
-        raise PaypalApiError(_FRESH_FOLDER)
-    if not receipt.exists():
-        return {}
-    if not receipt.is_file():
-        raise PaypalApiError(_FRESH_FOLDER)
-    try:
-        _, payload = load_manifest(receipt)
-    except (OSError, ValueError) as exc:
-        raise PaypalApiError(_FRESH_FOLDER) from exc
-    records: dict[str, dict[str, Any]] = {}
-    if payload.get("provider") != "paypal":
-        raise PaypalApiError(_FRESH_FOLDER)
-    for entry in payload["artifacts"]:
-        name = entry.get("name") if isinstance(entry, dict) else None
-        if not isinstance(name, str) or name in records:
-            raise PaypalApiError(_FRESH_FOLDER)
-        records[name] = entry
-    return records
-
-
 def _check_local_reports(
     stage: Stage, wanted: dict[str, dict[str, MonthWindow]], skip_existing: bool, tz_name: str,
 ) -> None:
@@ -521,7 +497,10 @@ def _check_local_reports(
     Only inspect filenames in the stage. Never follow a path from a receipt.
     A failed preflight must leave the previous manifest and all files intact.
     """
-    records = _previous_reports(stage) if skip_existing else {}
+    try:
+        records = stage._load_receipts() if skip_existing else {}
+    except (OSError, ValueError) as exc:
+        raise PaypalApiError(_FRESH_FOLDER) from exc
     candidates: list[tuple[str, ReportWindow, str, str]] = []
     for art_id, months in wanted.items():
         kind, ext = _REPORT_TYPES[art_id]
@@ -548,7 +527,8 @@ def _check_local_reports(
                 path.name != name or path.is_symlink() or not path.is_file()
                 or entry.get("provider") != "paypal" or entry.get("path") != name
                 or entry.get("artifact_id") != art_id or entry.get("kind") != kind
-                or entry.get("period") != period or entry.get("valid") is not True
+                or entry.get("period") != period or entry.get("scope") != "account"
+                or entry.get("valid") is not True
                 or not isinstance(meta, dict) or meta.get("timezone") != tz_name
                 or entry.get("sha256") != sha256_file(path) or not validator(path).valid
             ):

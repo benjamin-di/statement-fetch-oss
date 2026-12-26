@@ -927,6 +927,7 @@ async def run_async_fetch(
     req: FetchRequest,
     *,
     stage_dir: Path | None = None,
+    persist_receipts: bool = True,
     on_stage: Callable[[str], None] | None = None,
     on_live_view: Callable[[str], None] | None = None,
     poll_interval: float = WATCH_EVERY,
@@ -950,6 +951,8 @@ async def run_async_fetch(
             skip_existing=req.skip_existing,
             existing_keys=req.existing_keys,
         )
+        if not persist_receipts:
+            stage._persistent = False
         stage.attach_diagnostics(recorder)
     except Exception as exc:
         recorder.set_error(exc)

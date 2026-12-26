@@ -26,6 +26,13 @@ from ._contracts import (
     ValidationResult,
     ValidatorFn,
 )
+from ._receipts import (
+    RESERVED_RECEIPT_NAMES,
+    RESERVED_RECEIPT_PREFIXES,
+    load_receipts_for_reuse,
+    merge_receipts,
+    preflight_receipts,
+)
 
 
 class _ConfirmationHandler(Protocol):
@@ -40,7 +47,7 @@ class _ConfirmationHandler(Protocol):
     ) -> ConfirmationOutcome: ...
 
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,180}$")
-_RESERVED_STAGE_NAMES = frozenset({"manifest.json"})
+_RESERVED_STAGE_NAMES = frozenset({"manifest.json"}) | RESERVED_RECEIPT_NAMES
 _EXHAUSTED_SKIP_EXACT = frozenset({"empty"})
 _EXHAUSTED_SKIP_PREFIXES = (
     "already_held:",
@@ -280,6 +287,13 @@ def sanitize_filename(name: str) -> str:
     base = Path(name).name
     if not base or base in (".", ".."):
         raise ValueError(f"Unsafe staged filename: {name!r}")
+    base_low = base.lower()
+    if (
+        base_low in _RESERVED_STAGE_NAMES
+        or base_low.startswith(".manifest")
+        or base_low.startswith(RESERVED_RECEIPT_PREFIXES)
+    ):
+        raise ValueError(f"Reserved staged filename: {name!r}")
     p = Path(base)
     raw_stem = p.stem if p.suffix else base
     raw_ext = p.suffix.lower() if p.suffix else ""
@@ -291,7 +305,12 @@ def sanitize_filename(name: str) -> str:
         clean_stem = f"artifact-{digest}"
     max_stem = 180 - len(ext)
     candidate = f"{clean_stem[:max_stem]}{ext}"
-    if candidate.lower() in _RESERVED_STAGE_NAMES or candidate.startswith(".manifest"):
+    cand_low = candidate.lower()
+    if (
+        cand_low in _RESERVED_STAGE_NAMES
+        or cand_low.startswith(".manifest")
+        or cand_low.startswith(RESERVED_RECEIPT_PREFIXES)
+    ):
         raise ValueError(f"Reserved staged filename: {name!r}")
     if not _SAFE_FILENAME_RE.fullmatch(candidate):
         raise ValueError(f"Unsafe staged filename: {name!r}")
@@ -478,6 +497,7 @@ class Stage:
         self._existing_keys: set[str] = set()
         self.add_existing_keys(existing_keys)
         self.owns_dir = stage_dir is None
+        self._persistent = not self.owns_dir
         if stage_dir is None:
             raw = Path(tempfile.mkdtemp(prefix=f"sf-{provider_id}-"))
             os.chmod(raw, 0o700)
@@ -902,53 +922,101 @@ class Stage:
                     provider=self.provider_id, kind=kind, period=period, currency=currency, valid=False,
                     error=val.error or "invalid PDF",
                 )
+            clean_meta = {str(k): str(v) for k, v in (meta or {}).items() if str(v)}
+            facts = _resolve_artifact_facts(
+                art_spec=art_spec,
+                period=period,
+                meta=clean_meta,
+                scope=scope,
+                currency=currency or val.currency or clean_meta.get("currency", ""),
+            )
+            art = Artifact(
+                artifact_id=artifact_id,
+                path=dest,
+                name=safe_name,
+                sha256=h.hexdigest(),
+                bytes=size_bytes,
+                provider=self.provider_id,
+                kind=kind,
+                period=period,
+                currency=facts.currency,
+                valid=val.valid,
+                error=val.error,
+                observed_start=val.date_from,
+                observed_end=val.date_to,
+                meta=clean_meta,
+                content_addressed=eff_content_addressed,
+                rows=val.rows if val.rows is not None else None,
+                title=facts.title,
+                doc_type=facts.doc_type,
+                category=facts.category,
+                scope=facts.scope,
+                account_ref=facts.account_ref,
+                mask=facts.mask,
+                product=facts.product,
+                facts_missing=facts.facts_missing,
+            )
+            self._preflight_receipts()
             publish_exclusive_file(tmp, dest)
         finally:
             tmp.unlink(missing_ok=True)
 
+        if art.valid and self._persistent:
+            try:
+                self._persist_receipts((art,))
+            except BaseException:
+                self._preserve_receipt = True
+                dest.unlink(missing_ok=True)
+                raise
+
         if move and src_path != dest:
             src_path.unlink(missing_ok=True)
 
-        clean_meta = {str(k): str(v) for k, v in (meta or {}).items() if str(v)}
-        facts = _resolve_artifact_facts(
-            art_spec=art_spec,
-            period=period,
-            meta=clean_meta,
-            scope=scope,
-            currency=currency or val.currency or clean_meta.get("currency", ""),
-        )
-        art = Artifact(
-            artifact_id=artifact_id,
-            path=dest,
-            name=safe_name,
-            sha256=h.hexdigest(),
-            bytes=size_bytes,
-            provider=self.provider_id,
-            kind=kind,
-            period=period,
-            currency=facts.currency,
-            valid=val.valid,
-            error=val.error,
-            observed_start=val.date_from,
-            observed_end=val.date_to,
-            meta=clean_meta,
-            content_addressed=eff_content_addressed,
-            rows=val.rows if val.rows is not None else None,
-            title=facts.title,
-            doc_type=facts.doc_type,
-            category=facts.category,
-            scope=facts.scope,
-            account_ref=facts.account_ref,
-            mask=facts.mask,
-            product=facts.product,
-            facts_missing=facts.facts_missing,
-        )
         self._artifacts.append(art)
         self._record_missing_facts(artifact_id, facts.facts_missing)
         if not val.valid:
             self._errored_artifacts.add(artifact_id)
             self._errors.append(f"{safe_name}: {val.error or 'validation failed'}")
         return art
+
+    def _preflight_receipts(self) -> None:
+        """Verify receipt index integrity before publishing new artifacts in a persistent stage."""
+        if not self._persistent:
+            return
+        try:
+            preflight_receipts(self.root)
+        except (OSError, ValueError):
+            self._preserve_receipt = True
+            raise
+
+    def _load_receipts(self) -> dict[str, dict[str, Any]]:
+        """Load verified local receipts for explicit persistent stages (importing legacy manifest on first use)."""
+        if not self._persistent:
+            return {}
+        if self._previous_downloads is None:
+            self._previous_downloads = load_receipts_for_reuse(self.root)
+        return self._previous_downloads
+
+    def _persist_receipts(
+        self,
+        artifacts: Iterable[Artifact],
+        *,
+        remove_names: Iterable[str] = (),
+    ) -> None:
+        """Persist verified artifacts into the durable receipt index for explicit persistent stages."""
+        if not self._persistent:
+            return
+        valid_entries = [a.to_manifest_dict() for a in artifacts if a.valid]
+        removals = tuple(n for n in remove_names if n)
+        if not valid_entries and not removals:
+            return
+        merge_receipts(self.root, valid_entries, remove_names=removals, import_legacy=True)
+        if self._previous_downloads is not None:
+            for rname in removals:
+                if not (self.root / rname).exists():
+                    self._previous_downloads.pop(rname, None)
+            for item in valid_entries:
+                self._previous_downloads[item["name"]] = item
 
     def _receipt_conflict(self, artifact_id: str) -> ValueError:
         self._preserve_receipt = True
@@ -983,24 +1051,11 @@ class Stage:
             return None
         if not dest.is_file() or not meta.get("rel"):
             raise self._receipt_conflict(artifact_id)
-        if self._previous_downloads is None:
-            receipt = self.root / "manifest.json"
-            if receipt.is_symlink() or not receipt.is_file():
-                raise self._receipt_conflict(artifact_id)
-            try:
-                _, payload = load_manifest(receipt)
-            except (OSError, ValueError):
-                raise self._receipt_conflict(artifact_id) from None
-            if payload.get("provider") != self.provider_id:
-                raise self._receipt_conflict(artifact_id)
-            entries: dict[str, dict[str, Any]] = {}
-            for item in payload["artifacts"]:
-                name = item.get("name") if isinstance(item, dict) else None
-                if not isinstance(name, str) or name in entries:
-                    raise self._receipt_conflict(artifact_id)
-                entries[name] = item
-            self._previous_downloads = entries
-        entry = self._previous_downloads.get(filename, {})
+        try:
+            receipts = self._load_receipts()
+        except (OSError, ValueError):
+            raise self._receipt_conflict(artifact_id) from None
+        entry = receipts.get(filename, {})
         digest = entry.get("sha256")
         previous = entry.get("meta")
         if (
@@ -1036,6 +1091,63 @@ class Stage:
             raise self._receipt_conflict(artifact_id)
         return artifact
 
+    def _receipt_matches(
+        self,
+        entry: Mapping[str, Any],
+        *,
+        safe_name: str,
+        artifact_id: str,
+        kind: str,
+        period: str,
+        digest: str,
+        size_bytes: int,
+        facts: _ArtifactFacts,
+        clean_meta: Mapping[str, str],
+    ) -> bool:
+        """Return True iff `entry` proves the same provider, identity, size, and SHA-256."""
+        if (
+            entry.get("provider") != self.provider_id
+            or entry.get("name") != safe_name
+            or entry.get("path") != safe_name
+            or entry.get("valid") is not True
+            or entry.get("artifact_id") != artifact_id
+            or entry.get("kind") != kind
+            or entry.get("period") != period
+            or entry.get("sha256") != digest
+            or entry.get("bytes") != size_bytes
+            or entry.get("scope", "") != facts.scope
+            or entry.get("currency", "") != facts.currency
+            or entry.get("account_ref", "") != facts.account_ref
+            or entry.get("mask", "") != facts.mask
+            or entry.get("product", "") != facts.product
+            or entry.get("rel", "") != clean_meta.get("rel", "")
+        ):
+            return False
+        raw_meta = entry.get("meta")
+        if raw_meta is not None and not isinstance(raw_meta, Mapping):
+            return False
+        entry_meta = raw_meta or {}
+        for k, v in clean_meta.items():
+            if entry_meta.get(k, "") != v:
+                return False
+        for k in (
+            "rel",
+            "account_ref",
+            "account_number",
+            "iban",
+            "feed_account",
+            "account",
+            "mask",
+            "product",
+            "hub",
+            "source_account_digest",
+            "identity_policy",
+            "timezone",
+        ):
+            if entry_meta.get(k, "") != clean_meta.get(k, ""):
+                return False
+        return True
+
     def reuse_existing(
         self,
         filename: str,
@@ -1050,7 +1162,7 @@ class Stage:
         content_addressed: bool | None = None,
         expected_sha256: str | None = None,
     ) -> Artifact | None:
-        """Validate and register a staged file. With an expected digest, leave any mismatch intact."""
+        """Validate and register a staged file, enforcing known digest and identity."""
         if scope and scope not in ("account", "multi", "one"):
             raise ValueError(f"Invalid artifact scope {scope!r}; expected '', 'account', 'multi', or 'one'")
         safe_name = sanitize_filename(filename)
@@ -1091,8 +1203,6 @@ class Stage:
             # An existing file is user data even when it cannot be parsed.
             return None
         digest = sha256_file(dest)
-        if expected_sha256 is not None and digest != expected_sha256:
-            return None
         clean_meta = {str(k): str(v) for k, v in (meta or {}).items() if str(v)}
         facts = _resolve_artifact_facts(
             art_spec=art_spec,
@@ -1101,6 +1211,49 @@ class Stage:
             scope=scope,
             currency=currency or val.currency or clean_meta.get("currency", ""),
         )
+        if expected_sha256 is not None:
+            if digest != expected_sha256:
+                return None
+            if self._persistent:
+                try:
+                    receipts = self._load_receipts()
+                except (OSError, ValueError):
+                    self._preserve_receipt = True
+                    return None
+                entry = receipts.get(safe_name)
+                if entry is not None and not self._receipt_matches(
+                    entry,
+                    safe_name=safe_name,
+                    artifact_id=artifact_id,
+                    kind=kind,
+                    period=period,
+                    digest=digest,
+                    size_bytes=size_bytes,
+                    facts=facts,
+                    clean_meta=clean_meta,
+                ):
+                    return None
+        else:
+            if not self._persistent:
+                return None
+            try:
+                receipts = self._load_receipts()
+            except (OSError, ValueError):
+                self._preserve_receipt = True
+                return None
+            entry = receipts.get(safe_name)
+            if entry is None or not self._receipt_matches(
+                entry,
+                safe_name=safe_name,
+                artifact_id=artifact_id,
+                kind=kind,
+                period=period,
+                digest=digest,
+                size_bytes=size_bytes,
+                facts=facts,
+                clean_meta=clean_meta,
+            ):
+                return None
         art = Artifact(
             artifact_id=artifact_id,
             path=dest,
@@ -1186,10 +1339,8 @@ class Stage:
             new_path = raw_new.resolve()
             if new_path.parent != self.root:
                 raise ValueError(f"Renamed path escapes stage root: {safe_new!r}")
-            if new_path != art.path:
-                if new_path.exists():
-                    raise FileExistsError(f"Cannot rename onto existing artifact: {safe_new!r}")
-                publish_exclusive_file(art.path, new_path)
+            if new_path != art.path and new_path.exists():
+                raise FileExistsError(f"Cannot rename onto existing artifact: {safe_new!r}")
             merged_meta = dict(art.meta)
             if meta_updates:
                 for k, v in meta_updates.items():
@@ -1251,6 +1402,24 @@ class Stage:
                 product=eff_product,
                 facts_missing=facts.facts_missing,
             )
+            if updated.valid and self._persistent:
+                self._preflight_receipts()
+            if new_path != art.path:
+                publish_exclusive_file(art.path, new_path)
+            if updated.valid and self._persistent:
+                try:
+                    self._persist_receipts(
+                        (updated,),
+                        remove_names=(old_name,) if old_name != safe_new else (),
+                    )
+                except BaseException:
+                    self._preserve_receipt = True
+                    if new_path != art.path and new_path.exists() and not art.path.exists():
+                        try:
+                            publish_exclusive_file(new_path, art.path)
+                        except OSError:
+                            pass
+                    raise
             self._artifacts[idx] = updated
             self._sync_missing_facts_warnings(art.artifact_id, art.facts_missing, updated.facts_missing)
             return updated
@@ -1657,6 +1826,16 @@ class Stage:
         requested_artifacts: tuple[str, ...] | list[str] | None = None,
         diagnostics: dict[str, Any] | None = None,
     ) -> Path:
+        if self._persistent:
+            valid_entries = [a.to_manifest_dict() for a in self._artifacts if a.valid]
+            if self._preserve_receipt:
+                if valid_entries:
+                    try:
+                        merge_receipts(self.root, valid_entries, import_legacy=True)
+                    except (OSError, ValueError):
+                        pass
+            else:
+                merge_receipts(self.root, valid_entries, import_legacy=True)
         # A partial result must not replace the evidence needed to resolve a local conflict.
         manifest_path = self.root / (
             f"manifest.partial-{secrets.token_hex(8)}.json" if self._preserve_receipt else "manifest.json"

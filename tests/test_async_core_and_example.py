@@ -1648,7 +1648,9 @@ def test_native_page_download_closes_popup_on_timeout(tmp_path: Path) -> None:
     assert popup.closed is True
 
 
+@pytest.mark.parametrize("with_file", [True, False])
 def test_cli_fetch_deliver_on_empty_stage_uploading_and_json_fields(
+    with_file: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -1663,6 +1665,7 @@ def test_cli_fetch_deliver_on_empty_stage_uploading_and_json_fields(
             return None
 
         def deliver(self, manifest_path: Path, *, config=None, dry_run: bool = False) -> api.SinkResult:
+            assert not list(manifest_path.parent.glob(".statement-fetch-receipts*"))
             delivered.append(manifest_path)
             return api.SinkResult(sink_id=self.id, ok=True, status="uploaded")
 
@@ -1678,7 +1681,10 @@ def test_cli_fetch_deliver_on_empty_stage_uploading_and_json_fields(
             return True
 
         async def fetch(self, pg: api.Page, req: api.FetchRequest, stage: api.Stage) -> None:
-            stage.skip("csv", "empty")
+            if not with_file:
+                stage.skip("csv", "empty")
+                return
+            stage.add_bytes(b"date,amount\n2026-11-01,1\n", artifact_id="csv", kind="csv", period="2026-11", filename="one.csv")
 
         async def logoff(self, pg: api.Page) -> None:
             return None
@@ -1714,7 +1720,7 @@ def test_cli_fetch_deliver_on_empty_stage_uploading_and_json_fields(
     assert len(delivered) == 1
     assert "[empty-prov] stage=uploading" in cap.err
     payload = json.loads(cap.out)
-    assert payload["status"] == "empty"
+    assert payload["status"] == ("ok" if with_file else "empty")
     assert payload["period_start"] == "2026-11-01"
     assert payload["period_end"] == "2026-11-30"
     assert payload["coverage"]["csv"]["exhausted"] is True

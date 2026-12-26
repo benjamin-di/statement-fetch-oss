@@ -737,6 +737,7 @@ def test_ibkr_reuse_requires_matching_receipt(tmp_path: Path, change: str) -> No
     first = fetch()
     assert first.status == "ok"
     saved = first.artifacts[0].path
+    (output / ".statement-fetch-receipts.json").unlink(missing_ok=True)
     receipt = output / "manifest.json"
     payload = json.loads(receipt.read_bytes())
     entry = payload["artifacts"][0]

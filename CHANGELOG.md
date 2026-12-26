@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.37.0] - 2026-12-27
+
+### Added
+- Keep a private receipt index in persistent output directories. Check existing files against saved evidence across shorter collections, interrupted runs and retries.
+- Import compatible receipts from older manifests and keep PayPal report bounds and time zones tied to the saved file. Only the current run appears in its manifest.
+
+### Upgrade
+- Action required: none.
+- Rollback: Compatible with 2.36.1. Keep the hidden index and existing files together. Older versions consult only the latest manifest and can require a fresh output directory for earlier periods.
+
 ## [2.36.1] - 2026-12-27
 
 ### Fixed

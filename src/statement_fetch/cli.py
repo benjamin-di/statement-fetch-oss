@@ -426,6 +426,7 @@ def _run_fetch(args: argparse.Namespace, *, registry: api.PluginRegistry | None 
                 host,
                 req,
                 stage_dir=effective_stage_dir,
+                persist_receipts=not auto_stage,
                 on_stage=_on_stage,
                 debug_dir=getattr(args, "debug_dir", None),
                 no_logoff=bool(getattr(args, "no_logoff", False)),

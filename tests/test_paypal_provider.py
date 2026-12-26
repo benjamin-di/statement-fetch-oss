@@ -469,6 +469,7 @@ def test_paypal_reuses_months_and_ranges_without_portal_history(tmp_path: Path, 
 @pytest.mark.parametrize("case", ["missing", "malformed", "legacy", "zone", "changed", "invalid", "symlink"])
 def test_paypal_refuses_unverified_local_files(tmp_path: Path, dates: dict[str, date], case: str) -> None:
     first, _, _ = _run(tmp_path, _FakePaypalPage(), **dates)
+    (first.root / ".statement-fetch-receipts.json").unlink(missing_ok=True)
     receipt = first.root / "manifest.json"
     record = json.loads(receipt.read_text())
     path = first.artifacts[0].path
@@ -576,6 +577,7 @@ def test_paypal_runner_preserves_manifest_when_second_artifact_fails(tmp_path: P
     page = _FakePaypalPage()
     first = asyncio.run(api.run_async_fetch(provider, Host(), req, stage_dir=tmp_path))
     assert first.status == "ok" and first.manifest_path
+    (tmp_path / ".statement-fetch-receipts.json").unlink(missing_ok=True)
     receipt = first.manifest_path
     csv = first.artifacts[1].path
     payload = json.loads(receipt.read_text())

@@ -93,10 +93,18 @@ Both show **USD 2,500.00**. Run the command again to reuse the files.
 
 ```text
 demo-statements/
+├── .statement-fetch-receipts.json
+├── .statement-fetch-receipts.lock
 ├── example-bank--checking-statement_2026-11.pdf
 ├── example-bank--checking-transactions_2026-11-01_to_2026-11-30.csv
 └── manifest.json
 ```
+
+The hidden receipt index belongs to this directory. Keep it private with your
+downloads. It lets `--skip-existing` check a file after a narrower run or a
+failed refresh. A legacy file without a compatible receipt may need a fresh
+download for comparison. If a receipt conflicts, keep the original files and
+retry in a new folder. Only files in the current manifest are uploaded.
 
 Stop the server with Ctrl-C in terminal 1. Then check the files offline.
 
