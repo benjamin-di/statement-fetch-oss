@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -73,6 +74,7 @@ class _FakePaypalPage:
         self.tz = tz
         self.statements: list[dict[str, Any]] = []
         self.activity: list[dict[str, Any]] = []
+        self.downloads = 0
         self.created: list[tuple[str, dict[str, Any]]] = []
         self.ready_after_polls = ready_after_polls
         self._polls_since_create: dict[str, int] = {}
@@ -113,6 +115,7 @@ class _FakePaypalPage:
             return part
         path, body = arg["path"], arg["body"]
         if expression == paypal._FETCH_FILE_EXPR:
+            self.downloads += 1
             names = body.get("files") or body.get("reportNames") or []
             data = _PDF if path == paypal._API_DOWNLOAD_STATEMENT else _CSV
             assert names and all(paypal._REPORT_FILE_RE.fullmatch(n) for n in names)
@@ -166,10 +169,11 @@ def _run(
         clock=lambda: float(page.sleeps),
         now_fn=(lambda: now) if now is not None else None,
     )
-    stage = api.Stage("paypal", tmp_path / "stage", spec=prov.spec)
+    stage = api.Stage("paypal", tmp_path / "stage", spec=prov.spec, skip_existing=req_kw.get("skip_existing", False))
     req_kw.setdefault("artifacts", prov.spec.default_artifact_ids())
     req = api.FetchRequest(period_start=start, period_end=end, **req_kw)
     asyncio.run(prov.fetch(page, req, stage))
+    stage.write_manifest(period_start=start, period_end=end, requested_artifacts=req.artifacts)
     return stage, stage.finalize(req.artifacts, req.period_start, req.period_end), req
 
 
@@ -419,3 +423,190 @@ def test_paypal_stops_waiting_inside_the_runners_time_budget(tmp_path: Path) -> 
     assert status == "partial"
     assert page.sleeps <= 8  # one clock tick per poll in the fake
     assert {s["artifact"] for s in stage.skipped} == {"statement-pdf", "activity-csv"}
+
+
+_NOVEMBER = dict(start=date(2026, 11, 1), end=date(2026, 11, 30), today=date(2026, 12, 1))
+_YEAR = dict(start=date(2025, 1, 1), end=date(2025, 12, 31), today=date(2026, 12, 1))
+
+
+@pytest.mark.parametrize("artifacts", [("statement-pdf",), ("statement-pdf", "activity-csv"), ("activity-csv",)])
+@pytest.mark.parametrize("zone", ["America/New_York", "", "invalid zone"])
+def test_paypal_checks_zone_before_any_report(tmp_path: Path, artifacts: tuple[str, ...], zone: str) -> None:
+    page = _FakePaypalPage(tz=zone)
+    with pytest.raises(paypal.PaypalApiError, match="time zone"):
+        _run(tmp_path, page, **_NOVEMBER, artifacts=artifacts)
+    assert not page.created and not page.downloads
+    assert not list((tmp_path / "stage").iterdir())
+
+
+def test_paypal_november_dst_and_reuse_preflight(tmp_path: Path) -> None:
+    zone = "America/New_York"
+    page = _FakePaypalPage(tz=zone)
+    stage, status, _ = _run(tmp_path, page, **_NOVEMBER, options={"timezone": zone})
+    assert status == "ok"
+    pdf, csv = [body["formdata"] for _, body in page.created]
+    assert (pdf["startDate"], pdf["endDate"]) == ("2026-11-01T04:00:00.000Z", "2026-12-01T04:59:59.999Z")
+    assert (csv["start_date"], csv["end_date"]) == ("20261101040000", "20261201045959")
+    assert all(a.meta["timezone"] == zone for a in stage.artifacts)
+    with pytest.raises(paypal.PaypalApiError, match="--opt timezone=America/New_York"):
+        _run(tmp_path, page, **_NOVEMBER, artifacts=("statement-pdf",), skip_existing=True)
+    assert page.downloads == 2
+
+
+@pytest.mark.parametrize("dates", [_NOVEMBER, _YEAR, {**_YEAR, "end": date(2026, 2, 28)}])
+def test_paypal_reuses_months_and_ranges_without_portal_history(tmp_path: Path, dates: dict[str, date]) -> None:
+    first, _, _ = _run(tmp_path, _FakePaypalPage(), **dates)
+    for _ in range(2):
+        page = _FakePaypalPage()
+        stage, status, _req = _run(tmp_path, page, **dates, skip_existing=True)
+        assert status == "ok"
+        assert {a.name: a for a in stage.artifacts} == {a.name: a for a in first.artifacts}
+        assert not page.created and not page.downloads
+
+
+@pytest.mark.parametrize("dates", [_NOVEMBER, _YEAR])
+@pytest.mark.parametrize("case", ["missing", "malformed", "legacy", "zone", "changed", "invalid", "symlink"])
+def test_paypal_refuses_unverified_local_files(tmp_path: Path, dates: dict[str, date], case: str) -> None:
+    first, _, _ = _run(tmp_path, _FakePaypalPage(), **dates)
+    receipt = first.root / "manifest.json"
+    record = json.loads(receipt.read_text())
+    path = first.artifacts[0].path
+    if case == "missing":
+        receipt.unlink()
+    elif case == "malformed":
+        receipt.write_text("{")
+    elif case == "legacy":
+        record["artifacts"][0].pop("meta", None)
+        receipt.write_text(json.dumps(record))
+    elif case == "changed":
+        path.write_bytes(_PDF.replace(b"000", b"111"))
+    elif case == "invalid":
+        path.write_bytes(b"invalid")
+        record["artifacts"][0]["sha256"] = api.sha256_file(path)
+        receipt.write_text(json.dumps(record))
+    elif case == "symlink":
+        target = path.rename(tmp_path / "target.pdf")
+        path.symlink_to(target)
+    before = path.read_bytes()
+    zone = "America/New_York" if case == "zone" else "UTC"
+    page = _FakePaypalPage(tz=zone)
+    with pytest.raises(paypal.PaypalApiError, match="fresh"):
+        _run(tmp_path, page, **dates, skip_existing=True, options={"timezone": zone})
+    assert path.read_bytes() == before
+    assert not page.created and not page.downloads
+
+
+def test_paypal_never_reuses_a_broader_report(tmp_path: Path) -> None:
+    _run(tmp_path, _FakePaypalPage(), **_YEAR)
+    page = _FakePaypalPage()
+    stage, status, _ = _run(tmp_path, page, **{**_YEAR, "end": date(2025, 1, 31)}, skip_existing=True)
+    assert status == "ok" and page.downloads == 2
+    assert {a.period for a in stage.artifacts} == {"2025-01"}
+
+
+def test_paypal_retry_keeps_split_ranges_and_fills_only_the_missing_file(tmp_path: Path) -> None:
+    page = _FakePaypalPage()
+    page.statements.append(_statement_report(paypal.MonthWindow(2025, 3)))
+    first, _, _ = _run(tmp_path, page, **_YEAR)
+    assert len(first.artifacts) == 4
+    missing = next(a for a in first.artifacts if a.period == "2025-03")
+    missing.path.unlink()
+    retry = _FakePaypalPage()
+    stage, status, _ = _run(tmp_path, retry, **_YEAR, skip_existing=True)
+    assert status == "ok" and retry.downloads == len(retry.created) == 1
+    assert {a.name for a in stage.artifacts} == {a.name for a in first.artifacts}
+    assert retry.created[0][1]["formdata"]["startDate"] == "2025-03-01T00:00:00.000Z"
+
+
+def test_paypal_refuses_file_appearing_during_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "stage" / "paypal--statement_2026-11.pdf"
+    other = _PDF.replace(b"000", b"111")
+    download = paypal.PaypalProvider._download
+
+    async def racing_download(*args: Any, **kwargs: Any) -> bytes:
+        data = await download(*args, **kwargs)
+        path.write_bytes(other)
+        return data
+
+    monkeypatch.setattr(paypal.PaypalProvider, "_download", racing_download)
+    with pytest.raises((FileExistsError, paypal.PaypalApiError)):
+        _run(tmp_path, _FakePaypalPage(), **_NOVEMBER, skip_existing=True)
+    assert path.read_bytes() == other
+
+
+def test_paypal_verifies_calendar_before_skipping_current_month(tmp_path: Path) -> None:
+    # Already December in Berlin, still November in UTC.
+    now = datetime(2026, 11, 30, 23, 30, tzinfo=UTC)
+    provider = paypal.PaypalProvider(now_fn=lambda: now)
+    page = _FakePaypalPage(tz="Europe/Berlin")
+    req = api.FetchRequest(period_start=date(2026, 11, 1), period_end=date(2026, 11, 30))
+    stage = api.Stage("paypal", tmp_path, spec=provider.spec)
+    with pytest.raises(paypal.PaypalApiError, match="--opt timezone=Europe/Berlin"):
+        asyncio.run(provider.fetch(page, req, stage))
+    assert not stage.skipped and not page.created
+
+
+def test_paypal_history_requires_closed_utc_statement_and_matching_extension() -> None:
+    month = paypal.MonthWindow(2026, 11)
+    row = _statement_report(month)
+    for bad in (dict(row, created="Nov 29, 2026T1:19:35 AM"), dict(row, end=row["end"][:-1] + "+01:00")):
+        assert paypal._pick_report([bad], month, statement=True) is None
+    assert paypal._pick_report([dict(row, created="Dec 1, 2026T12:00:00 AM")], month, statement=True)
+    assert paypal.held_range_months(["paypal--statement_2025-01-01_to_2025-12-31.csv"], "statement") == {}
+
+
+@pytest.mark.parametrize("case", ["duplicate", "wrong-path", "bad-csv", "receipt-link", "changed-csv"])
+def test_paypal_runner_preserves_manifest_when_second_artifact_fails(tmp_path: Path, case: str) -> None:
+    class Host:
+        name = "fake"
+        target_kind = "web"
+
+        async def open(self, target: Any, *, timeout_s: float = 60.0) -> _FakePaypalPage:
+            return page
+
+        async def close(self) -> None:
+            pass
+
+    provider = paypal.PaypalProvider(today_fn=lambda: _YEAR["today"])
+    req = api.FetchRequest(
+        period_start=_YEAR["start"], period_end=_YEAR["end"],
+        artifacts=provider.spec.default_artifact_ids(), explicit_range=True, skip_existing=True,
+    )
+    page = _FakePaypalPage()
+    first = asyncio.run(api.run_async_fetch(provider, Host(), req, stage_dir=tmp_path))
+    assert first.status == "ok" and first.manifest_path
+    receipt = first.manifest_path
+    csv = first.artifacts[1].path
+    payload = json.loads(receipt.read_text())
+    if case == "duplicate":
+        payload["artifacts"].append(payload["artifacts"][1])
+        receipt.write_text(json.dumps(payload))
+    elif case == "wrong-path":
+        payload["artifacts"][1]["path"] = "../other.csv"
+        receipt.write_text(json.dumps(payload))
+    elif case == "receipt-link":
+        target = receipt.rename(tmp_path / "other.json")
+        receipt.symlink_to(target)
+    elif case == "bad-csv":
+        csv.write_bytes(b"invalid")
+    else:
+        csv.write_bytes(_CSV + b"\n")
+    before = receipt.read_bytes(), csv.read_bytes()
+    page = _FakePaypalPage()
+    retry = asyncio.run(api.run_async_fetch(provider, Host(), req, stage_dir=tmp_path))
+    assert retry.status == "error" and "fresh" in str(retry.errors)
+    assert not page.created and not page.downloads and not retry.artifacts
+    assert (receipt.read_bytes(), csv.read_bytes()) == before
+
+
+@pytest.mark.parametrize("contents", [b"broken", _PDF + b"\n"])
+def test_expected_digest_prevents_reuse_or_removal_of_changed_file(tmp_path: Path, contents: bytes) -> None:
+    stage = api.Stage("paypal", tmp_path, spec=paypal.PaypalProvider.spec, skip_existing=True)
+    path = tmp_path / "paypal--statement_2026-11.pdf"
+    path.write_bytes(_PDF)
+    expected = api.sha256_file(path)
+    path.write_bytes(contents)
+    assert stage.reuse_existing(
+        path.name, artifact_id="statement-pdf", kind="statement", period="2026-11", expected_sha256=expected,
+    ) is None
+    assert not stage.artifacts and path.read_bytes() == contents

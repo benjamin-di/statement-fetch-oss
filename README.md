@@ -28,18 +28,54 @@ statement-fetch fetch paypal --month 2026-11 --dry-run
   period=2026-11-01..2026-11-30 artifacts=statement-pdf,activity-csv
 ```
 
+## Download your own statements
+
+For a browser download, install Chromium support once in the same environment.
+Prefer to try it without a financial account? [Use the sample bank](#try-the-sample-bank).
+
+```bash
+python -m pip install "statement-fetch[playwright]"
+playwright install chromium
+```
+
+**[Interactive Brokers][ibkr] · A year of monthly activity statements**
+
+Choose your IBKR region. This example requests just the monthly PDFs for 2025.
+Without the artifact filter, the tool also checks for tax forms.
+
+```bash
+statement-fetch fetch ibkr --from 2025-01-01 --to 2025-12-31 \
+  --opt region=us --artifacts activity-statement-pdf --output-dir ./ibkr-2025
+```
+
+**[PayPal Personal][paypal] · A statement PDF and activity CSV**
+
+Pick a completed month and replace the example time zone with your account’s
+reporting time zone. PayPal may need a few minutes to generate missing reports.
+
+```bash
+statement-fetch fetch paypal --month 2026-11 \
+  --opt timezone=America/New_York --output-dir ./paypal-2026-11 --skip-existing
+```
+
+Sign in when prompted. Keep a private folder for each account and date range.
+If PayPal is still generating a report, repeat the same command later. Keep
+`manifest.json` next to the downloads so the tool can check them before reuse.
+
+See the [provider guide][providers] for annual IBKR tax documents, Deutsche
+Bank document selection and Revolut Android setup.
+
 ## Try the sample bank
 
 ![Example Bank demo. Sign in locally, download a statement and transactions, then verify both files offline.](https://github.com/benjamin-di/statement-fetch-oss/raw/v2.33.2/docs/example-bank.gif)
 
 The package includes a local bank with synthetic data. Use a desktop where
-Chromium can open a window. Activate the same virtual environment in both terminals.
+Chromium can open a window. [Install browser support](#download-your-own-statements) and activate
+the same virtual environment in both terminals.
 
-**Terminal 1** · Install browser support and start the sample bank.
+**Terminal 1** · Start the sample bank.
 
 ```bash
-python -m pip install "statement-fetch[playwright]"
-playwright install chromium
 python -m statement_fetch.demo --port 8765
 ```
 
@@ -71,24 +107,6 @@ statement-fetch upload ./demo-statements --local-only --json
 With `--local-only`, nothing is uploaded. Look for `"verified": 2` and `"errors": []`.
 This confirms that the files match the manifest. It cannot establish who issued
 the documents or whether a portal returned every expected statement.
-
-## Download your own statements
-
-With browser support installed, choose a completed month and your PayPal
-account's reporting time zone. Use a separate, private directory for each account.
-
-```bash
-statement-fetch fetch paypal --month 2026-11 \
-  --opt timezone=America/New_York --output-dir ./paypal-2026-11 --skip-existing
-```
-
-Sign in to PayPal when prompted. PayPal may need time to generate a missing
-report. If the run returns partial results, run the same command later to
-reuse matching files and check for newly available reports.
-
-See the [provider guide][providers] for IBKR regional logins, Deutsche Bank
-document selection and Revolut Android setup. Run `statement-fetch providers`
-to list installed providers and document types.
 
 ## Before you sign in
 

@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.34.0] - 2026-12-26
+
+### Added
+- Providers can require a matching SHA-256 digest when reusing staged files and disable automatic filename reuse when adding downloads.
+
+### Fixed
+- PayPal checks its reporting time zone before requesting or reusing reports, including PDF-only runs. If the zone is unavailable or differs from the configured one, the run stops.
+- PayPal retries with `--skip-existing` check the previous manifest and reuse verified monthly and grouped reports. For older downloads without a recorded zone, keep the originals and choose a fresh output folder.
+- The quickstart and provider guide show how to select IBKR monthly PDFs, check annual documents and retry pending PayPal reports.
+
+### Upgrade
+- Action required: none.
+- Rollback: Compatible with `2.33.3`. That version lacks the PayPal reporting period and reuse checks.
+
 ## [2.33.3] - 2026-12-26
 
 ### Fixed

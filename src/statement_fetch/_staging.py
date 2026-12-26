@@ -789,7 +789,9 @@ class Stage:
         validator: ValidatorFn | None = None,
         move: bool = True,
         content_addressed: bool | None = None,
+        reuse_on_collision: bool = True,
     ) -> Artifact:
+        """Stage a file. Set reuse_on_collision=False to require an exclusive new destination."""
         if scope and scope not in ("account", "multi", "one"):
             raise ValueError(f"Invalid artifact scope {scope!r}; expected '', 'account', 'multi', or 'one'")
         raw_src = Path(src)
@@ -806,7 +808,7 @@ class Stage:
         if dest.parent != self.root:
             raise ValueError(f"Staged path escapes stage root: {safe_name!r}")
         if dest.exists():
-            if self._skip_existing and not any(a.name == safe_name for a in self._artifacts):
+            if reuse_on_collision and self._skip_existing and not any(a.name == safe_name for a in self._artifacts):
                 reused = self.reuse_existing(
                     safe_name,
                     artifact_id=artifact_id,
@@ -926,8 +928,9 @@ class Stage:
         meta: Mapping[str, str] | None = None,
         validator: ValidatorFn | None = None,
         content_addressed: bool | None = None,
+        expected_sha256: str | None = None,
     ) -> Artifact | None:
-        """Validate and register an already-staged file in `stage.root` (for `--skip-existing` reruns)."""
+        """Validate and register a staged file. With an expected digest, leave any mismatch intact."""
         if scope and scope not in ("account", "multi", "one"):
             raise ValueError(f"Invalid artifact scope {scope!r}; expected '', 'account', 'multi', or 'one'")
         safe_name = sanitize_filename(filename)
@@ -940,6 +943,8 @@ class Stage:
                         f"Staged artifact {safe_name!r} already registered for artifact_id {existing.artifact_id!r}, "
                         f"cannot reuse for {artifact_id!r}"
                     )
+                if expected_sha256 is not None and existing.sha256 != expected_sha256:
+                    return None
                 return existing
         raw_dest = self.root / safe_name
         if raw_dest.is_symlink():
@@ -963,8 +968,13 @@ class Stage:
         val = eff_validator(dest) if eff_validator is not None else ValidationResult(valid=size_bytes > 0)
         period_err = _check_authoritative_period(period, val)
         if not val.valid or period_err:
+            if expected_sha256 is not None:
+                return None
             # Remove the invalid prior staged file so the provider can re-download and re-stage cleanly.
             dest.unlink(missing_ok=True)
+            return None
+        digest = sha256_file(dest)
+        if expected_sha256 is not None and digest != expected_sha256:
             return None
         clean_meta = {str(k): str(v) for k, v in (meta or {}).items() if str(v)}
         facts = _resolve_artifact_facts(
@@ -978,7 +988,7 @@ class Stage:
             artifact_id=artifact_id,
             path=dest,
             name=safe_name,
-            sha256=sha256_file(dest),
+            sha256=digest,
             bytes=size_bytes,
             provider=self.provider_id,
             kind=kind,
@@ -1015,6 +1025,7 @@ class Stage:
         scope: Literal["", "account", "multi", "one"] = "",
         meta: Mapping[str, str] | None = None,
         validator: ValidatorFn | None = None,
+        reuse_on_collision: bool = True,
     ) -> Artifact:
         """Stage in-memory bytes atomically with `0o600` permissions, SHA-256 hashing, and validation."""
         safe_name = sanitize_filename(filename)
@@ -1033,6 +1044,7 @@ class Stage:
                 meta=meta,
                 validator=validator,
                 move=True,
+                reuse_on_collision=reuse_on_collision,
             )
         finally:
             tmp.unlink(missing_ok=True)

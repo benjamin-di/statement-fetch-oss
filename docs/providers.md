@@ -23,11 +23,31 @@ Run `statement-fetch providers` to list installed providers and `statement-fetch
 
 - `region` (default: `global`, choices: `global`, `us`, `hk`, `ie`, `uk`, `ca`, `au`, `sg`, `jp`): Regional IBKR entity portal to open for login. Set this to the regional entity where your account is domiciled so IBKR does not hand off the session to another domain mid-login.
 
-### Example
+### Monthly activity statements
+
+For one monthly PDF, choose a completed month and your account’s region.
+The explicit artifact filter skips the default tax form check.
 
 ```bash
-statement-fetch fetch ibkr --month 2026-11 --opt region=us --output-dir ./statements
+statement-fetch fetch ibkr --month 2026-11 --opt region=us \
+  --artifacts activity-statement-pdf --output-dir ./ibkr-2026-11
 ```
+
+### Annual statements and tax forms
+
+For year-end filing, request the annual activity PDF and the bundle of
+available tax forms. The ZIP contents depend on your account.
+
+```bash
+statement-fetch fetch ibkr --from 2025-01-01 --to 2025-12-31 --opt region=us \
+  --artifacts tax-forms,activity-statement-annual-pdf --output-dir ./ibkr-annual
+```
+
+**Expect files for 2024 and 2025 if both are available.** IBKR publishes
+some forms after the year ends. For any date range within a single calendar
+year, including a single month, the tool checks the previous year too for
+both annual document types. A range spanning multiple years checks just
+the years it touches.
 
 ---
 
@@ -36,7 +56,10 @@ statement-fetch fetch ibkr --month 2026-11 --opt region=us --output-dir ./statem
 - **Target:** Web (`--host playwright`, `--host chrome`, or `--host chrome-attach`)
 - **Portal:** `www.paypal.com/reports` (personal accounts)
 
-PayPal generates monthly statements and activity CSVs asynchronously. `statement-fetch` requests missing completed calendar months, reuses reports that PayPal already has in its history, and downloads them when ready. Any report still generating when the wait budget expires is left for the next run without creating duplicate requests.
+Choose completed calendar months. The tool looks for matching reports in
+PayPal’s history, requests missing reports and downloads them when ready.
+A date range includes each completed month it touches, even if you select
+only part of that month. The current month is skipped.
 
 ### Artifacts
 
@@ -50,11 +73,36 @@ PayPal generates monthly statements and activity CSVs asynchronously. `statement
 - `timezone` (default: `UTC`): IANA time zone of your PayPal account (e.g. `UTC`, `America/New_York`, `Europe/Berlin`, `Asia/Tokyo`). Calendar-month boundaries are computed in this time zone and checked against the account time zone reported by PayPal's activity endpoint.
 - `report_wait_s` (default: `1200`): Total seconds to wait across artifacts for PayPal to finish generating requested reports before returning partial results.
 
-### Example
+### Fetch a statement and its activity
 
 ```bash
-statement-fetch fetch paypal --month 2026-11 --opt timezone=America/New_York --output-dir ./statements
+statement-fetch fetch paypal --month 2026-11 \
+  --opt timezone=America/New_York --output-dir ./paypal-2026-11 --skip-existing
 ```
+
+Replace the example zone with the one PayPal reports for your account.
+The tool checks it before requesting or reusing reports, even with
+`--artifacts statement-pdf`. If the zones differ, check the suggested
+`--opt timezone=…` value. If PayPal omits the zone, try again later.
+
+### Backfill and retry
+
+```bash
+statement-fetch fetch paypal --from 2025-01-01 --to 2025-12-31 \
+  --opt timezone=America/New_York --output-dir ./paypal-2025 --skip-existing
+```
+
+PayPal can combine consecutive months into one report. For example, a
+full-year request can produce `paypal--statement_2025-01-01_to_2025-12-31.pdf`
+and one activity CSV. Existing reports can split the year into smaller ranges.
+
+If a report is pending, rerun the same command later. Keep the private folder
+and its `manifest.json` together for that account and batch. With
+`--skip-existing`, the tool checks the recorded reporting zone, period,
+file format and checksum before reusing local files. These checks cannot
+identify the account. Another run can replace the manifest. If a file has
+changed or the manifest lacks the zone, keep the old files and use a fresh
+output folder.
 
 ---
 

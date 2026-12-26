@@ -888,7 +888,7 @@ def check_playwright_available() -> dict[str, Any]:
     if found is None:
         return {
             "ok": False,
-            "error": "playwright not installed (install with: pip install playwright && playwright install chromium)",
+            "error": 'Playwright is missing. Run python -m pip install "statement-fetch[playwright]" and then playwright install chromium.',
         }
     pkg, _factory = found
     try:

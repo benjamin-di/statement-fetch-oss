@@ -86,6 +86,13 @@ my-host = "my_pkg.host:MyHostPlugin"
 - Built-in hosts: `PlaywrightHostPlugin`, `ChromeHostPlugin`, `CdpChromeHostPlugin`, `AgentDeviceHostPlugin` in `statement_fetch.api`
 - Versioning: the entry-point group names (`statement_fetch.providers`, `statement_fetch.sinks`, `statement_fetch.hosts`) and `statement_fetch.api` define the `API_VERSION = 2` compatibility boundary.
 
+For reports whose filenames alone cannot establish a match, check their
+metadata before calling `Stage.reuse_existing(..., expected_sha256=digest)`.
+If validation or the digest check fails, this returns `None` and leaves the
+file in place. Use `reuse_on_collision=False` with `Stage.add` or
+`Stage.add_bytes` to refuse a file that appears during the download, even
+when the user selected `--skip-existing`.
+
 ## CLI Exit Codes & Manifest Schema
 
 - **Exit codes:** `0` (`EXIT_OK`, ok/empty), `1` (`EXIT_ERROR`, including `host_busy`/`window_closed`), `2` (`EXIT_USAGE`), `3` (`EXIT_LOGIN_TIMEOUT`), `4` (`EXIT_PARTIAL`), `130` (interrupted / Ctrl-C).

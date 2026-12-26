@@ -8,9 +8,9 @@ same-origin JSON endpoints. After the human sign-in the provider stays on `/repo
 those endpoints with the page's CSRF token, so no menus, date pickers or dialogs are driven:
 
   - `statement-pdf`: "Statements - monthly and custom" (report type `MSRCSR`), one PDF per
-    calendar month, created on demand and generated asynchronously (usually within minutes).
+    requested range, created on demand and generated asynchronously (usually within minutes).
   - `activity-csv`: "Activity report" (report type `DLOG`, balance-affecting transactions), one CSV
-    per calendar month, also generated asynchronously.
+    per requested range, also generated asynchronously.
 
 Reports that already exist for a month (from an earlier run or made by hand) are reused, so a
 report still generating when a run's wait ends is simply downloaded by the next run.
@@ -37,6 +37,8 @@ from ..api import (
     WebTarget,
     format_artifact_filename,
     is_allowed_post_login_url,
+    load_manifest,
+    sha256_file,
     validate_csv,
     validate_pdf,
 )
@@ -354,12 +356,15 @@ def _local_month_window(start_local: datetime, end_local: datetime) -> ReportWin
 def _report_window(report: dict[str, Any], *, statement: bool, tz: ZoneInfo = _UTC_ZONE) -> ReportWindow | None:
     try:
         if statement:
-            start = utc_to_local(datetime.strptime(str(report.get("start") or "")[:19], "%Y-%m-%dT%H:%M:%S"), tz)
-            end = utc_to_local(datetime.strptime(str(report.get("end") or "")[:19], "%Y-%m-%dT%H:%M:%S"), tz)
+            raw_start, raw_end = str(report.get("start")), str(report.get("end"))
+            if not raw_start.endswith("Z") or not raw_end.endswith("Z"):
+                return None
+            start = utc_to_local(datetime.fromisoformat(raw_start), tz)
+            end = utc_to_local(datetime.fromisoformat(raw_end), tz)
         else:
             start = datetime.strptime(str(report.get("start") or ""), "%Y-%m-%d %H:%M:%S")
             end = datetime.strptime(str(report.get("end") or ""), "%Y-%m-%d %H:%M:%S")
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
     return _local_month_window(start, end)
 
@@ -383,7 +388,7 @@ def held_range_months(keys: tuple[str, ...] | list[str], kind: str) -> dict[str,
     for key in keys:
         name = str(key).strip().rsplit("/", 1)[-1].lower()
         m = _HELD_RANGE_RE.fullmatch(name)
-        if not m or m.group(1) != kind:
+        if not m or m.group(1) != kind or m.group(4) != ("pdf" if kind == "statement" else "csv"):
             continue
         try:
             start, end = date.fromisoformat(m.group(2)), date.fromisoformat(m.group(3))
@@ -404,7 +409,15 @@ def _statement_matches(report: dict[str, Any], win: MonthWindow | ReportWindow, 
     if str(report.get("format") or "").upper() != "PDF":
         return False
     start_iso, end_iso = win.statement_dates(tz)
-    return str(report.get("start") or "")[:19] == start_iso[:19] and str(report.get("end") or "")[:19] == end_iso[:19]
+    # History rounds the requested .999Z end down to .000Z. Require UTC and
+    # the exact second, and exclude reports issued before the month closed.
+    start, end = str(report.get("start")), str(report.get("end"))
+    if start not in (start_iso, start_iso[:19] + "Z"):
+        return False
+    if end not in (end_iso, end_iso[:19] + ".000Z", end_iso[:19] + "Z"):
+        return False
+    created = _report_created_utc(report, tz=tz)
+    return created is None or created > datetime.fromisoformat(end_iso)
 
 
 def _activity_matches(report: dict[str, Any], win: MonthWindow | ReportWindow, *, tz: ZoneInfo = _UTC_ZONE) -> bool:
@@ -453,6 +466,108 @@ def _pick_report(
     if ready:
         return ready[0]
     return candidates[0] if candidates else None
+
+
+_REPORT_TYPES = {STATEMENT_ARTIFACT: ("statement", "pdf"), ACTIVITY_ARTIFACT: ("activity", "csv")}
+_FRESH_FOLDER = "Cannot verify existing PayPal files. Keep the originals and use a fresh --output-dir."
+
+
+def _unheld_months(
+    stage: Stage, req: FetchRequest, art_id: str, months: list[MonthWindow],
+) -> dict[str, MonthWindow]:
+    kind, ext = _REPORT_TYPES[art_id]
+    held_ranges = held_range_months(req.existing_keys, kind)
+    held_named: set[str] = set()
+    wanted = {}
+    for win in months:
+        if win.period in held_ranges:
+            name = held_ranges[win.period]
+            if name not in held_named:
+                held_named.add(name)
+                stage.skip(art_id, f"already_held:{name}", exhausted=True)
+        elif not stage.skip_known_existing(art_id, format_artifact_filename("paypal", kind, win.period, ext)):
+            wanted[win.period] = win
+    return wanted
+
+
+def _previous_reports(stage: Stage) -> dict[str, dict[str, Any]]:
+    receipt = stage.root / "manifest.json"
+    if receipt.is_symlink():
+        raise PaypalApiError(_FRESH_FOLDER)
+    if not receipt.exists():
+        return {}
+    if not receipt.is_file():
+        raise PaypalApiError(_FRESH_FOLDER)
+    try:
+        _, payload = load_manifest(receipt)
+    except (OSError, ValueError) as exc:
+        raise PaypalApiError(_FRESH_FOLDER) from exc
+    records: dict[str, dict[str, Any]] = {}
+    if payload.get("provider") != "paypal":
+        raise PaypalApiError(_FRESH_FOLDER)
+    for entry in payload["artifacts"]:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or name in records:
+            raise PaypalApiError(_FRESH_FOLDER)
+        records[name] = entry
+    return records
+
+
+def _check_local_reports(
+    stage: Stage, wanted: dict[str, dict[str, MonthWindow]], skip_existing: bool, tz_name: str,
+) -> None:
+    """Check the entire batch before registering files or creating reports.
+
+    Only inspect filenames in the stage. Never follow a path from a receipt.
+    A failed preflight must leave the previous manifest and all files intact.
+    """
+    records = _previous_reports(stage) if skip_existing else {}
+    candidates: list[tuple[str, ReportWindow, str, str]] = []
+    for art_id, months in wanted.items():
+        kind, ext = _REPORT_TYPES[art_id]
+        prefix = f"paypal--{kind}_"
+        for path in stage.root.glob(f"{prefix}*.{ext}"):
+            period = path.stem[len(prefix):]
+            if period in months:
+                win = ReportWindow(months[period], months[period])
+            else:
+                match = _HELD_RANGE_RE.fullmatch(path.name)
+                if not match:
+                    continue
+                first, last = months.get(match[2][:7]), months.get(match[3][:7])
+                if not first or not last or first.first_day >= last.first_day:
+                    continue
+                win = ReportWindow(first, last)
+                if win.period != period or not all(m.period in months for m in win.months):
+                    continue
+            name = format_artifact_filename("paypal", kind, win.period, ext)
+            entry = records.get(name, {})
+            meta = entry.get("meta")
+            validator = validate_pdf if art_id == STATEMENT_ARTIFACT else validate_csv
+            if (
+                path.name != name or path.is_symlink() or not path.is_file()
+                or entry.get("provider") != "paypal" or entry.get("path") != name
+                or entry.get("artifact_id") != art_id or entry.get("kind") != kind
+                or entry.get("period") != period or entry.get("valid") is not True
+                or not isinstance(meta, dict) or meta.get("timezone") != tz_name
+                or entry.get("sha256") != sha256_file(path) or not validator(path).valid
+            ):
+                raise PaypalApiError(_FRESH_FOLDER)
+            candidates.append((art_id, win, name, entry["sha256"]))
+
+    # History can split a year around existing monthly reports. Prefer the
+    # longest complete ranges, and only request the remaining gaps.
+    candidates.sort(key=lambda item: (-len(item[1].months), -item[1].first_day.toordinal()))
+    for art_id, win, name, digest in candidates:
+        if not all(m.period in wanted[art_id] for m in win.months):
+            continue
+        if stage.reuse_existing(
+            name, artifact_id=art_id, kind=_REPORT_TYPES[art_id][0], period=win.period,
+            scope="account", meta={"timezone": tz_name}, expected_sha256=digest,
+        ) is None:
+            raise PaypalApiError(_FRESH_FOLDER)
+        for month in win.months:
+            del wanted[art_id][month.period]
 
 
 class PaypalProvider:
@@ -577,7 +692,13 @@ class PaypalProvider:
     async def _list_activity(self, page: Page, *, expected_tz: str) -> list[dict[str, Any]]:
         res = await self._api(page, _API_DLOG, {"apiType": "activityDownload", "isAdmin": False}, pick="activity")
         tz = str(res.get("tz") or "")
-        if tz and tz != expected_tz:
+        if not re.fullmatch(r"[A-Za-z0-9_+./-]{1,128}", tz):
+            raise PaypalApiError("PayPal did not return a usable reporting time zone. Try again later.")
+        if tz != expected_tz:
+            try:
+                resolve_timezone(tz)
+            except (ValueError, OSError) as exc:
+                raise PaypalApiError("PayPal returned an unknown reporting time zone. Try again later.") from exc
             raise PaypalApiError(
                 f"account time zone {tz!r} does not match configured timezone {expected_tz!r} "
                 f"(pass --opt timezone={tz})"
@@ -674,46 +795,27 @@ class PaypalProvider:
         self,
         page: Page,
         stage: Stage,
-        req: FetchRequest,
         *,
-        statement: bool,
-        months: list[MonthWindow],
+        art_id: str,
+        wanted: dict[str, MonthWindow],
         deadline: float,
         tz_name: str,
         tz: ZoneInfo,
-    ) -> bool:
-        """Fetch `months` for one artifact; False when there was nothing left to fetch."""
-        art_id = STATEMENT_ARTIFACT if statement else ACTIVITY_ARTIFACT
-        kind, ext = ("statement", "pdf") if statement else ("activity", "csv")
-        await self._goto(page, PAYPAL_STATEMENTS_URL if statement else PAYPAL_ACTIVITY_URL)
+        activity: list[dict[str, Any]] | None,
+    ) -> None:
+        statement = art_id == STATEMENT_ARTIFACT
+        kind, ext = _REPORT_TYPES[art_id]
 
         async def _list_reports() -> list[dict[str, Any]]:
             if statement:
                 return await self._list_statements(page)
             return await self._list_activity(page, expected_tz=tz_name)
 
-        held_ranges = held_range_months(req.existing_keys, kind)
-        held_named: set[str] = set()
-        wanted: dict[str, MonthWindow] = {}
-        for win in months:
-            if win.period in held_ranges:
-                name = held_ranges[win.period]
-                if name not in held_named:
-                    held_named.add(name)
-                    stage.skip(art_id, f"already_held:{name}", exhausted=True)
-                continue
-            name = format_artifact_filename("paypal", kind, win.period, ext)
-            if stage.skip_known_existing(art_id, name):
-                continue
-            if req.skip_existing and stage.reuse_existing(
-                name, artifact_id=art_id, kind=kind, period=win.period, scope="account"
-            ) is not None:
-                continue
-            wanted[win.period] = win
-        if not wanted:
-            return True  # every month was recorded as held or reused above
-
-        reports = await _list_reports()
+        if not statement and activity is not None:
+            reports = activity
+        else:
+            await self._goto(page, PAYPAL_STATEMENTS_URL if statement else PAYPAL_ACTIVITY_URL)
+            reports = await _list_reports()
         now = self._now_fn()
         # Reuse reports PayPal already has for whole months we still need (ready ones and longer
         # ranges first), then cover the remaining gaps with one report per calendar year.
@@ -783,7 +885,10 @@ class PaypalProvider:
                     stage.error(f"{name}: download failed ({exc})", artifact_id=art_id)
                     failed.add(period)
                     continue
-                stage.add_bytes(data, artifact_id=art_id, kind=kind, period=period, filename=name, scope="account")
+                stage.add_bytes(
+                    data, artifact_id=art_id, kind=kind, period=period, filename=name, scope="account",
+                    meta={"timezone": tz_name}, reuse_on_collision=False,
+                )
                 downloaded += 1
             if not pending and not (queue and may_create):
                 break  # done, or PayPal refuses with nothing of ours in progress
@@ -801,43 +906,37 @@ class PaypalProvider:
             f"months={len(wanted)} created={created} refusals={refusals} downloaded={downloaded} "
             f"pending={len(pending)} unrequested={len(queue)} failed={len(failed)}",
         )
-        return True
 
     async def fetch(self, page: Page, req: FetchRequest, stage: Stage) -> None:
-        if req.existing_keys:
-            stage.add_existing_keys(req.existing_keys)
         artifacts = self.spec.resolve_artifacts(req.artifacts)
         tz_name, tz = resolve_timezone(str(req.options.get("timezone") or ""))
-        months = complete_months(req.period_start, req.period_end, self._today(tz))
-
         end = self._clock() + self._wait_budget(req)
-        for idx, art_id in enumerate(artifacts):
-            accounted = False
-            if months:
-                # Share what is left evenly with the artifacts still to come; unused time carries over.
-                now = self._clock()
-                deadline = now + max(0.0, end - now) / (len(artifacts) - idx)
-                accounted = await self._collect(
-                    page,
-                    stage,
-                    req,
-                    statement=art_id == STATEMENT_ARTIFACT,
-                    months=months,
-                    deadline=deadline,
-                    tz_name=tz_name,
-                    tz=tz,
-                )
-                stage.record_coverage(
-                    art_id,
-                    covered_from=months[0].first_day.isoformat(),
-                    covered_to=months[-1].last_day.isoformat(),
-                )
-            if not months:
-                # No calendar month in the range has ended yet, so there was nothing to check.
+        # The account calendar also determines whether the last month has ended.
+        await self._goto(page, PAYPAL_ACTIVITY_URL)
+        activity: list[dict[str, Any]] | None = await self._list_activity(page, expected_tz=tz_name)
+        months = complete_months(req.period_start, req.period_end, self._today(tz))
+        if not months:
+            for art_id in artifacts:
                 stage.skip(art_id, "not-issued:current-month", exhausted=False)
                 stage.record_coverage(art_id, exhausted=False, truncated_reason="not_issued")
-            elif not accounted:
-                stage.skip(art_id, "filtered_out:no-complete-month", exhausted=True)
+            return
+
+        stage.add_existing_keys(req.existing_keys)
+        wanted = {art_id: _unheld_months(stage, req, art_id, months) for art_id in artifacts}
+        _check_local_reports(stage, wanted, req.skip_existing, tz_name)
+        remaining = [art_id for art_id in artifacts if wanted[art_id]]
+        for idx, art_id in enumerate(remaining):
+            now = self._clock()
+            deadline = now + max(0.0, end - now) / (len(remaining) - idx)
+            await self._collect(
+                page, stage, art_id=art_id, wanted=wanted[art_id], deadline=deadline,
+                tz_name=tz_name, tz=tz, activity=activity,
+            )
+            activity = None  # refresh history after a potentially long statement run
+        for art_id in artifacts:
+            stage.record_coverage(
+                art_id, covered_from=months[0].first_day.isoformat(), covered_to=months[-1].last_day.isoformat(),
+            )
 
     async def logoff(self, page: Page) -> None:
         try:
