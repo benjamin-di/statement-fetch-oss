@@ -7,7 +7,51 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DEMO_CSV = b"Date,Description,Amount,Currency,Balance\n2026-11-30,PAYROLL,1000.00,USD,2500.00\n"
-DEMO_PDF = b"%PDF-1.4\n% synthetic example-bank statement\n%%EOF\n"
+
+
+def _sample_statement() -> bytes:
+    """Build one synthetic page using standard PDF fonts, with no runtime dependencies."""
+    content = b"""0.06 0.15 0.23 rg 0 644 612 148 re f
+1 1 1 rg
+BT /Bold 25 Tf 44 731 Td (Example Bank) Tj ET
+BT /Regular 14 Tf 44 694 Td (Monthly statement   /   November 2026) Tj ET
+0.06 0.15 0.23 rg
+BT /Bold 12 Tf 44 582 Td (Opening balance) Tj 192 0 Td (Deposits) Tj 165 0 Td (Closing balance) Tj ET
+BT /Regular 17 Tf 44 550 Td (USD 1,500.00) Tj 192 0 Td (USD 1,000.00) Tj ET
+0.02 0.42 0.36 rg
+BT /Bold 17 Tf 401 550 Td (USD 2,500.00) Tj ET
+0.92 0.96 0.96 rg 44 454 524 36 re f
+0.06 0.15 0.23 rg
+BT /Bold 11 Tf 56 468 Td (Date) Tj 110 0 Td (Description) Tj 158 0 Td (Amount) Tj 122 0 Td (Balance) Tj ET
+BT /Regular 12 Tf 56 428 Td (30 Nov 2026) Tj 110 0 Td (PAYROLL) Tj 158 0 Td (+1,000.00) Tj 122 0 Td (2,500.00) Tj ET
+0.28 0.36 0.43 rg
+BT /Regular 11 Tf 44 46 Td (Sample data for the statement-fetch demo) Tj ET
+"""
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
+        b"/Resources << /Font << /Regular 5 0 R /Bold 6 0 R >> >> >>",
+        b"<< /Length %d >>\nstream\n" % len(content) + content + b"endstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>",
+    ]
+    # PDF cross-references point to byte offsets, including the header and newlines.
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, obj in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf.extend(b"%d 0 obj\n%s\nendobj\n" % (number, obj))
+    start = len(pdf)
+    size = len(objects) + 1
+    pdf.extend(b"xref\n0 %d\n0000000000 65535 f \n" % size)
+    for offset in offsets:
+        pdf.extend(b"%010d 00000 n \n" % offset)
+    pdf.extend(b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n" % (size, start))
+    return bytes(pdf) + b"%%EOF\n"
+
+
+DEMO_PDF = _sample_statement()
 
 _LOGIN_HTML = """<!doctype html>
 <html><head><title>Example Bank Login</title></head>

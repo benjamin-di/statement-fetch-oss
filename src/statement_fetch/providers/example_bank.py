@@ -7,9 +7,9 @@ exclusively from `statement_fetch.api`:
   - Human login detection (`is_logged_in`)
   - Deterministic download (`page.download(Click(...))`) + manifest-first staging (`Stage.add`)
   - Cooperative `--skip-existing` support when re-running against an existing `--output-dir`
-  - Guaranteed session logoff (`logoff`)
+  - Best-effort session logoff (`logoff`)
 
-Real institution providers live in separate packages registered via the
+Additional providers can be registered from separate packages via the
 `statement_fetch.providers` entry-point group.
 """
 from __future__ import annotations

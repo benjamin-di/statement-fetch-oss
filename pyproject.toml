@@ -4,8 +4,9 @@ build-backend = "hatchling.build"
 
 [project]
 name = "statement-fetch"
-version = "2.33.1"
-description = "Zero-LLM async fetcher, structural validator, and pluggable sink runner for statements, invoices, and documents from authenticated portals and apps."
+version = "2.33.2"
+description = "Download statements, transaction CSVs and tax documents from PayPal, Interactive Brokers, Deutsche Bank and Revolut with a Python CLI."
+keywords = ["bank statements", "transaction history", "personal finance", "PayPal", "IBKR", "Deutsche Bank", "Revolut"]
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "benjamin-di" }]
@@ -24,6 +25,9 @@ dependencies = []
 [project.urls]
 Homepage = "https://github.com/benjamin-di/statement-fetch-oss"
 Repository = "https://github.com/benjamin-di/statement-fetch-oss"
+Documentation = "https://github.com/benjamin-di/statement-fetch-oss/blob/main/docs/providers.md"
+Changelog = "https://github.com/benjamin-di/statement-fetch-oss/blob/main/CHANGELOG.md"
+Issues = "https://github.com/benjamin-di/statement-fetch-oss/issues"
 
 [project.optional-dependencies]
 pdf = [

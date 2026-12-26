@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.33.2] - 2026-12-26
+
+### Fixed
+- Open the Example Bank PDF in a standard reader and compare its closing balance with the sample CSV.
+- Repeat the quickstart with `--skip-existing` and verify the downloads offline. The provider table and CLI reference cover account support, browser choices and the limits of sign-out and validation.
+
+### Upgrade
+- Action required: None.
+- Rollback: Compatible with `2.33.1`.
+
 ## [2.33.1] - 2026-12-23
 
 ### Fixed

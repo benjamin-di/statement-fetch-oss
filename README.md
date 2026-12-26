@@ -1,139 +1,123 @@
 # statement-fetch
 
-Zero-LLM async fetcher, structural validator, and pluggable sink runner for statements, invoices, and documents from authenticated portals and apps.
+**Download bank statements, transaction CSVs and broker tax documents from the command line.**
 
-## What It's For
+You sign in and complete two-factor authentication in your browser or app.
+`statement-fetch` collects the original files, runs basic format checks and saves them
+locally with SHA-256 checksums. No LLM or API key is required.
 
-Any authenticated web portal or app behind human login/2FA that periodically issues PDFs, CSVs, JSONs, or ZIP archives can be automated as a small deterministic provider plugin — without ever handing credentials or live sessions to an LLM:
+| Supported service | Documents | Sign-in |
+| --- | --- | --- |
+| [PayPal Personal][paypal] | Monthly statement PDFs and activity CSVs | Browser |
+| [Interactive Brokers (IBKR)][ibkr] | Monthly and annual activity PDFs, annual tax ZIPs | Browser |
+| [Deutsche Bank Germany][deutsche] | Account and card transactions, Postfach statements and tax documents | Browser |
+| [Revolut Personal][revolut] | Current, savings, investment, crypto and commodity statements, annual fee statements | Android with ADB and a share receiver |
 
-- **Banking, cards & brokerage:** monthly statements, transaction CSVs, trade confirmations, custody and tax reports.
-- **Private funds & wealth portals:** quarterly partner reports, capital calls, distributions, K-1s, and audit letters.
-- **Insurance & healthcare:** policy documents, claims summaries, explanation-of-benefits (EOBs), and annual tax certificates from insurer postboxes.
-- **Billing, utilities & SaaS/cloud:** monthly VAT invoices and usage exports from telecoms, utilities, cloud providers, and SaaS billing portals.
-- **Payroll, HR & pensions:** payslips, annual wage/tax statements, and retirement or pension summaries.
-- **Government, tax & property:** tax assessment notices, social-security records, and mortgage/HOA/property-management statements.
-- **Downstream pipelines (via `statement_fetch.sinks`):** route verified, SHA-256-hashed manifests directly into personal accounting ledgers, document management systems (e.g. Paperless-ngx), encrypted local folders, or private knowledge bases.
+## Preview a download
 
-## Security Model ("Zero-LLM-in-Portal")
-
-1. **Human sign-in:** A real session host (built-in Chromium/Chrome for web, or a third-party mobile/custom host plugin) opens the target. The human completes authentication and 2FA; no credentials or LLM tokens touch the live session.
-2. **Per-host confinement:** Each host enforces and documents its own confinement boundary. Built-in `playwright` and `chrome` hosts confine top-level navigations, HTTP 3xx redirects (single/multi-hop and POST), `target="_blank"` popups, and in-page `fetch_bytes()` calls to the provider's declared `WebTarget.allowed_hosts` via Chromium CDP `Fetch.enable` and context routing (`chrome-attach` enforces tab-scoped CDP confinement). Custom/mobile host plugins define and enforce their own target confinement.
-3. **Deterministic fetch & atomic staging:** After `is_logged_in()` succeeds, deterministic provider code downloads documents into a per-run `0o700` staging directory, validates every artifact using its declared validator (defaulting to non-empty; built-in validators cover PDF, CSV, JSON, and bounded ZIP), writes `0o600` artifacts with SHA-256 digests, and produces a portable `manifest.json`.
-4. **Guaranteed logoff & pluggable sinks:** `logoff()` and host teardown run in `finally:` even on error or Ctrl-C. Sinks (`statement_fetch.sinks`) verify every manifest entry and SHA-256 before delivering.
-
-## Installation
-
-Requires Python 3.11+:
+In a Python 3.11+ virtual environment, preview a month of PayPal reports.
+This runs without a browser, account or connection to PayPal.
 
 ```bash
-pip install "statement-fetch[playwright]"
+python -m pip install statement-fetch
+statement-fetch fetch paypal --month 2026-11 --dry-run
+```
+
+```text
+[dry-run] paypal (PayPal) via --host playwright -> https://www.paypal.com/signin
+  period=2026-11-01..2026-11-30 artifacts=statement-pdf,activity-csv
+```
+
+## Try the sample bank
+
+![Example Bank demo. Sign in locally, download a statement and transactions, then verify both files offline.](https://github.com/benjamin-di/statement-fetch-oss/raw/v2.33.2/docs/example-bank.gif)
+
+The package includes a local bank with synthetic data. Use a desktop where
+Chromium can open a window. Activate the same virtual environment in both terminals.
+
+**Terminal 1** · Install browser support and start the sample bank.
+
+```bash
+python -m pip install "statement-fetch[playwright]"
 playwright install chromium
+python -m statement_fetch.demo --port 8765
 ```
 
-## Quickstart (Demo Portal, From a Clone)
-
-Install Chromium into the project environment:
-
-```bash
-uv run --extra playwright playwright install chromium
-```
-
-In one terminal, start the bundled zero-dependency loopback demo portal:
+**Terminal 2** · Fetch the sample month into a fresh folder. Click **Sign in**
+when the browser opens. The sample bank requires no credentials.
 
 ```bash
-uv run python -m statement_fetch.demo --port 8765
-```
-
-In another terminal, fetch statements and export them to a local directory with an immutable receipt manifest:
-
-```bash
-uv run --extra playwright statement-fetch fetch example-bank \
+statement-fetch fetch example-bank --month 2026-11 \
   --opt base_url=http://127.0.0.1:8765 \
-  --upload --sink dir --sink-dir ./exported
+  --output-dir ./demo-statements --skip-existing
 ```
 
-Verify a staged or exported manifest offline:
+Open the PDF and compare its closing balance with the final row in the CSV.
+Both show **USD 2,500.00**. Run the command again to reuse the files.
+
+```text
+demo-statements/
+├── example-bank--checking-statement_2026-11.pdf
+├── example-bank--checking-transactions_2026-11-01_to_2026-11-30.csv
+└── manifest.json
+```
+
+Stop the server with Ctrl-C in terminal 1. Then check the files offline.
 
 ```bash
-uv run statement-fetch upload ./exported/manifest-*.json --local-only --json
+statement-fetch upload ./demo-statements --local-only --json
 ```
 
-## Built-in Providers
+With `--local-only`, nothing is uploaded. Look for `"verified": 2` and `"errors": []`.
+This confirms that the files match the manifest. It cannot establish who issued
+the documents or whether a portal returned every expected statement.
 
-In addition to `example-bank`, `statement-fetch` includes deterministic providers for:
+## Download your own statements
 
-- **`ibkr`** — Interactive Brokers Client Portal (annual tax ZIPs, monthly/annual activity PDFs; regional entity portal selectable via `--opt region=...`)
-- **`paypal`** — PayPal personal accounts (monthly statement PDFs & activity CSVs; account timezone selectable via `--opt timezone=...`)
-- **`deutsche-bank`** — Deutsche Bank Germany (`meine.deutsche-bank.de` account/card turnovers & Postfach PDFs)
-- **`revolut`** — Revolut Personal on Android (`--host agent-device` + `android/statement-sink` share receiver)
-
-See [docs/providers.md](docs/providers.md) for artifacts, options, and setup details.
-
-## Session Hosts (`--host`)
-
-`statement-fetch` supports three built-in browser hosts (via the optional `[playwright]` extra, with zero browser extensions or background daemons) plus an Android host (`agent-device` via `adb`):
-
-| Host | Command | Best for | Confinement |
-|---|---|---|---|
-| `playwright` *(default for web)* | `--host playwright` | Isolated ephemeral Playwright Chromium | Full browser-context + CDP `Fetch.enable` + popup confinement |
-| `chrome` | `--host chrome` *(optional `--host-opt profile=<dir>`)* | Installed Google Chrome with a dedicated `0o700` persistent profile (keeps password-manager extensions & trusted-device cookies; no `playwright install chromium` needed) | Full browser-context + CDP `Fetch.enable` + popup confinement |
-| `chrome-attach` | `--host chrome-attach` *(optional `--host-opt cdp_url=...`)* | Attaching to your already-open Chrome via `chrome://inspect/#remote-debugging` (auto-discovers `DevToolsActivePort`, never closes Chrome or other tabs) | Tab-scoped CDP `Fetch.enable` (main tab + 3xx redirects + `fetch_bytes`; shares your live Chrome context) |
-| `agent-device` *(default for Android)* | `--host agent-device` *(optional `--host-opt serial=...`)* | Android mobile apps over `adb` + `agent-device` (e.g. `revolut`) | Package-allowlist foreground gating + flock device exclusion |
+With browser support installed, choose a completed month and your PayPal
+account's reporting time zone. Use a separate, private directory for each account.
 
 ```bash
-# Check host readiness (does not require bundled Chromium for chrome / chrome-attach)
-statement-fetch doctor --host chrome
-statement-fetch doctor --host chrome-attach
-
-# Optional one-time setup for --host chrome (install password-manager extensions into the dedicated profile, then close Chrome)
-statement-fetch host-setup chrome
-
-# Run with installed Chrome (persistent dedicated profile)
-statement-fetch fetch example-bank --host chrome --opt base_url=http://127.0.0.1:8765
-
-# Attach to your already-running Chrome (enable chrome://inspect/#remote-debugging once)
-statement-fetch fetch example-bank --host chrome-attach --opt base_url=http://127.0.0.1:8765
+statement-fetch fetch paypal --month 2026-11 \
+  --opt timezone=America/New_York --output-dir ./paypal-2026-11 --skip-existing
 ```
 
-## Plugin API (`API_VERSION = 2`)
+Sign in to PayPal when prompted. PayPal may need time to generate a missing
+report. If the run returns partial results, run the same command later to
+reuse matching files and check for newly available reports.
 
-`statement-fetch` core is zero-dependency and **target-agnostic**: providers declare any `Target` implementing the open `Target` protocol (`kind`, `display_label`, `to_dict()`), and session hosts declare `target_kind` and register via `statement_fetch.hosts`. Built-in web providers use `WebTarget` + `Page` (with `--host auto` selecting `playwright`); third-party Android, iOS, desktop, or API ecosystems plug in cleanly as separate packages with zero changes to core.
+See the [provider guide][providers] for IBKR regional logins, Deutsche Bank
+document selection and Revolut Android setup. Run `statement-fetch providers`
+to list installed providers and document types.
 
-Third-party providers, sinks, and session hosts import from `statement_fetch.api` (or top-level `statement_fetch`) and register via Python entry points:
+## Before you sign in
 
-```toml
-[project.entry-points."statement_fetch.providers"]
-my-portal = "my_pkg.provider:MyPortalProvider"
+- Enter credentials only on the provider's own page or app. Install only plugins
+  you trust. Provider code runs inside your signed-in session.
+- The default web host uses an isolated Chromium session. The other [browser
+  options][reference] can retain cookies or share a running Chrome session.
+- Sign-out is best effort. Check your session on shared devices. Ending Android
+  automation does not confirm that Revolut signed you out.
+- Use a dedicated folder. On POSIX systems the tool sets the output directory
+  to owner-only access, even when it already exists.
 
-[project.entry-points."statement_fetch.sinks"]
-my-sink = "my_pkg.sink:MySink"
+## Add a provider
 
-[project.entry-points."statement_fetch.hosts"]
-my-host = "my_pkg.host:MyHostPlugin"
-```
+Missing your institution? Use the [Example Bank provider][example] and its
+[local browser test][test] as a template. You can [register a provider][reference]
+in a separate Python package. Keep statements, cookies and account details out
+of bug reports and test fixtures.
 
-- Reference provider: `src/statement_fetch/providers/example_bank.py`
-- Reference sink: `src/statement_fetch/sinks/directory.py`
-- Built-in hosts: `PlaywrightHostPlugin`, `ChromeHostPlugin`, `CdpChromeHostPlugin`, `AgentDeviceHostPlugin` in `statement_fetch.api`
-- Versioning: the entry-point group names (`statement_fetch.providers`, `statement_fetch.sinks`, `statement_fetch.hosts`) and `statement_fetch.api` define the `API_VERSION = 2` compatibility boundary.
+[CLI and plugin reference][reference] · [Contributing][contributing] · [Report a security issue][security] · [PyPI](https://pypi.org/project/statement-fetch/) · [MIT license][license]
 
-## CLI Exit Codes & Manifest Schema
-
-- **Exit codes:** `0` (`EXIT_OK`, ok/empty), `1` (`EXIT_ERROR`, including `host_busy`/`window_closed`), `2` (`EXIT_USAGE`), `3` (`EXIT_LOGIN_TIMEOUT`), `4` (`EXIT_PARTIAL`), `130` (interrupted / Ctrl-C).
-- **`manifest.json` (`schema_version = 1`):** `schema_version`, `api_version`, `tool_version`, `created_at`, `provider`, `period_start`, `period_end`, `artifacts[]` (`artifact_id`, `name`, `path` relative to manifest dir, `sha256`, `bytes`, `provider`, `kind`, `period`, `valid`, optional `currency`/`error`/`observed_start`/`observed_end`/`meta`), `skipped[]`, `errors[]`, `coverage`, `timings_s`.
-
-## Development Checks
-
-```bash
-make check
-```
-
-## Acquisition evidence
-
-Use `Stage.record_coverage(..., account_ref=...)` to record separate account results
-for an artifact. When account results differ, the artifact summary remains incomplete and
-`by_account` holds the individual results. Reading a manifest leaves the stage
-unchanged. Call `Stage.finalize` to update live accounting.
-
-Use `--include-gated-history` only to explicitly opt in to provider-supported
-historical retrieval. It is off by default and does not replace confirmation.
+[providers]: https://github.com/benjamin-di/statement-fetch-oss/blob/main/docs/providers.md
+[paypal]: https://github.com/benjamin-di/statement-fetch-oss/blob/main/docs/providers.md#paypal-paypal
+[ibkr]: https://github.com/benjamin-di/statement-fetch-oss/blob/main/docs/providers.md#interactive-brokers-ibkr
+[deutsche]: https://github.com/benjamin-di/statement-fetch-oss/blob/main/docs/providers.md#deutsche-bank-germany-deutsche-bank
+[revolut]: https://github.com/benjamin-di/statement-fetch-oss/blob/main/docs/providers.md#revolut-personal-revolut
+[reference]: https://github.com/benjamin-di/statement-fetch-oss/blob/main/docs/reference.md
+[example]: https://github.com/benjamin-di/statement-fetch-oss/blob/main/src/statement_fetch/providers/example_bank.py
+[test]: https://github.com/benjamin-di/statement-fetch-oss/blob/main/tests/test_demo_e2e_playwright.py
+[contributing]: https://github.com/benjamin-di/statement-fetch-oss/blob/main/CONTRIBUTING.md
+[security]: https://github.com/benjamin-di/statement-fetch-oss/blob/main/SECURITY.md
+[license]: https://github.com/benjamin-di/statement-fetch-oss/blob/main/LICENSE

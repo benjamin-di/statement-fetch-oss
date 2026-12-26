@@ -10,10 +10,12 @@ import time
 import urllib.request
 from dataclasses import dataclass
 from datetime import date
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal
 
 import pytest
+from pypdf import PdfReader
 
 import statement_fetch
 from statement_fetch import _playwright, _runner, _validators, api, cli, demo
@@ -513,7 +515,14 @@ def test_demo_server_serves_login_dashboard_and_downloads():
         with urllib.request.urlopen(f"{base_url}/download/checking.csv", timeout=5) as resp:
             assert resp.read() == demo.DEMO_CSV
         with urllib.request.urlopen(f"{base_url}/download/checking.pdf", timeout=5) as resp:
-            assert resp.read() == demo.DEMO_PDF
+            raw = resp.read()
+            assert raw == demo.DEMO_PDF
+            statement = PdfReader(BytesIO(raw), strict=True)
+            assert len(statement.pages) == 1
+            text = statement.pages[0].extract_text()
+            assert "Example Bank" in text
+            assert "November 2026" in text
+            assert "2,500.00" in text
 
 
 def test_fetch_same_origin_bytes_guards_hosts_and_protocol_relative(tmp_path: Path):

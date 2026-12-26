@@ -1,6 +1,6 @@
 # Built-in Providers
 
-`statement-fetch` bundles deterministic, Zero-LLM providers for several widely used financial portals alongside the `example-bank` reference template. Every provider follows the same security model: a human completes sign-in/2FA in a confined host, deterministic provider code downloads and validates artifacts into a `0o700` staging directory, and session logoff/teardown runs in `finally:`.
+Sign in and complete two-factor authentication yourself. Each provider then downloads files into a private staging directory. See the [session and file controls](reference.md) for browser choices, validation limits and sign-out behavior.
 
 Run `statement-fetch providers` to list installed providers and `statement-fetch fetch <provider> --dry-run` to inspect targets, artifacts, and options before opening a session.
 
