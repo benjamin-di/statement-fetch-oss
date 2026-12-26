@@ -351,13 +351,48 @@ def _select_db_accounts(
     return selected
 
 
+def _strip_download_decorators(filename: str) -> str:
+    name = Path(filename or "").name.strip()
+    name = re.sub(r"^\d+[-_](?=[A-Za-z])", "", name)
+    name = re.sub(r"(?:\s*\(\d+\))+(?=\.[^.]+$)", "", name)
+    return name
+
+
+def _normalize_db_rel(raw: str) -> str:
+    digits = re.sub(r"\D+", "", str(raw or "").strip())
+    if not digits:
+        return ""
+    return digits.lstrip("0") or "0"
+
+
 def _extract_rel_from_db_filename(filename: str) -> str:
-    m = re.search(r"Kontoumsaetze_\d+_(\d{5,8})_(\d{2})_", filename, re.IGNORECASE)
+    clean = _strip_download_decorators(filename)
+    m = re.search(r"Kontoumsaetze_\d+_(\d{5,10})_(\d{2})(?:_|\.)", clean, re.IGNORECASE)
     if m:
-        base = m.group(1).lstrip("0") or m.group(1)
+        base = m.group(1).lstrip("0") or "0"
         return f"{base}{m.group(2)}"
-    m_fb = re.search(r"Kontoumsaetze_\d+_(\d{5,10})_\d+_", filename, re.IGNORECASE)
-    return m_fb.group(1) if m_fb else ""
+    m_fb = re.search(r"Kontoumsaetze_\d+_(\d{5,10})(?:_|\.)", clean, re.IGNORECASE)
+    return _normalize_db_rel(m_fb.group(1)) if m_fb else ""
+
+
+def _extract_rels_from_db_csv_bytes(raw_bytes: bytes) -> set[str]:
+    """Read only the labeled account row. Transaction IBANs belong to counterparties."""
+    text = raw_bytes[:8192].decode("utf-8-sig", errors="replace")
+    rows = csv.reader(text.splitlines()[:12], delimiter=";")
+    found: set[str] = set()
+    for row in rows:
+        labels = [field.strip().lower() for field in row]
+        if "filial-/kontonummer" not in labels and not ("konto" in labels and "iban" in labels):
+            continue
+        for label, value in zip(labels, next(rows, []), strict=False):
+            if label == "iban" and re.fullmatch(r"DE\d{20}", re.sub(r"\s+", "", value).upper()):
+                found.add(_extract_postbox_rel(value))
+            if label == "filial-/kontonummer":
+                branch = re.fullmatch(r"\d{3}\s+(\d{5,10})\s+(\d{2})", value.strip())
+                if branch:
+                    found.add(_normalize_db_rel(branch[1] + branch[2]))
+        break
+    return found
 
 
 def _db_rel_fact(rel: str) -> dict[str, str]:
@@ -741,6 +776,8 @@ class DeutscheBankProvider:
         skip_existing: bool,
         used_names: set[str],
     ) -> None:
+        if not use_card_naming:
+            rel = _normalize_db_rel(rel)
         ext = "csv" if export_kind == "csv" else "pdf"
         export_dt = "csv-export" if export_kind == "csv" else "pdf-export"
         kind_slug = "card-turnovers" if use_card_naming else slugify_doc_part(f"{product_name}-{currency}")
@@ -773,12 +810,13 @@ class DeutscheBankProvider:
                 )
             )
             item_product = "card" if use_card_naming else _db_account_kind(product_name, rel)
-            if skip_existing and stage.reuse_existing(
+            if skip_existing and rel and expected_name not in used_names and stage._reuse_from_manifest(
                 expected_name,
                 artifact_id=artifact_id,
                 kind=kind_slug,
                 period=period_str,
                 currency=currency,
+                validator=_validate_db_csv if export_kind == "csv" else None,
                 scope="one",
                 meta={"rel": rel, "scope": "one", "product": item_product, **_db_rel_fact(rel)},
             ) is not None:
@@ -819,7 +857,20 @@ class DeutscheBankProvider:
             except DownloadTimeoutError:
                 continue
 
-            dl_rel = _extract_rel_from_db_filename(dl.name) or rel
+            extracted_fn_rel = _extract_rel_from_db_filename(dl.name)
+            if not use_card_naming and rel:
+                detected_rels: set[str] = set()
+                if extracted_fn_rel:
+                    detected_rels.add(_normalize_db_rel(extracted_fn_rel))
+                if export_kind == "csv":
+                    detected_rels.update(_extract_rels_from_db_csv_bytes(dl.read_bytes()))
+                detected_rels.discard("")
+                if any(d_rel != rel for d_rel in detected_rels):
+                    stage.skip(artifact_id, "downloaded_account_mismatch", exhausted=False)
+                    stage.error("Turnover account does not match selection", artifact_id=artifact_id)
+                    return
+
+            dl_rel = extracted_fn_rel or rel
             dest_name = (
                 format_artifact_filename("deutsche-bank", kind_slug, period_str, ext, rel=dl_rel)
                 if use_card_naming
@@ -848,6 +899,15 @@ class DeutscheBankProvider:
                         break
                     n += 1
 
+            resolved_currency = (insp.currency if insp is not None else "") or currency
+            meta = {"rel": dl_rel, "scope": "one", "product": item_product, **_db_rel_fact(dl_rel)}
+            if skip_existing and dest_name != expected_name and stage._reuse_from_manifest(
+                dest_name, artifact_id=artifact_id, kind=kind_slug, period=period_str,
+                currency=resolved_currency, scope="one", meta=meta, downloaded=dl,
+            ) is not None:
+                used_names.add(dest_name)
+                staged_ok = True
+                break
             stage.add(
                 dl,
                 artifact_id=artifact_id,
@@ -855,8 +915,9 @@ class DeutscheBankProvider:
                 period=period_str,
                 filename=dest_name,
                 scope="one",
-                meta={"rel": dl_rel, "scope": "one", "product": item_product, **_db_rel_fact(dl_rel)},
-                currency=(insp.currency if insp is not None else "") or currency,
+                reuse_on_collision=False,
+                meta={**meta, "identity_policy": "source-v1"},
+                currency=resolved_currency,
             )
             used_names.add(dest_name)
             staged_ok = True

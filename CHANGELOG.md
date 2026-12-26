@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.34.1] - 2026-12-26
+
+### Fixed
+- IBKR checks activity statement filenames and readable PDF headers against the selected account and period, checks tax package names and identified forms, and reselects the requested report after a timeout.
+- Deutsche Bank checks turnover exports against the selected account. Conflicting downloads leave the affected period open for retry.
+- Local retries of these downloads check the previous manifest and file digest. If a file conflicts or predates these checks, keep the original and retry in a fresh output folder.
+
+### Upgrade
+- Action required: none.
+- Rollback: Compatible with 2.34.0. That version lacks these identity checks and may reuse an unrelated local file.
+
 ## [2.34.0] - 2026-12-26
 
 ### Added

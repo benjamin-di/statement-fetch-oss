@@ -702,3 +702,356 @@ def test_deutsche_bank_postbox_exhausted_archive_newer_than_start_date(tmp_path:
     assert res.coverage["postbox_kontoabrechnung"]["exhausted"] is True
     assert res.coverage["postbox_kontoabrechnung"].get("truncated_reason") in (None, "")
     assert fake_pg.downloaded_postbox_rows == [0, 1]
+
+
+def _make_synthetic_db_csv(acct_branch: str, iban: str, *, empty: bool = False) -> bytes:
+    tx_row = (
+        ""
+        if empty
+        else "18.11.2026;18.11.2026;SEPA-Überweisung;Synthetic Counterparty;Payment;;;;;;;;;;;;100,00;EUR\r\n"
+    )
+    return (
+        "Umsätze\r\n"
+        "Konto;Filial-/Kontonummer;IBAN;Währung\r\n"
+        f"AktivKonto;{acct_branch};{iban};EUR\r\n"
+        "\r\n"
+        "Buchungstag;Wert;Umsatzart;Begünstigter / Auftraggeber;Verwendungszweck;IBAN / Kontonummer;BIC;Kundenreferenz;"
+        "Mandatsreferenz;Gläubiger ID;Fremde Gebühren;Betrag;Abweichender Empfänger;Anzahl der Aufträge;"
+        "Anzahl der Schecks;Soll;Haben;Währung\r\n"
+        f"{tx_row}"
+        "Kontostand;;;;1000,00;EUR\r\n"
+    ).encode("utf-8-sig")
+
+
+def test_deutsche_bank_rejects_wrong_account_turnover_csv_and_pdf_with_decorators(tmp_path: Path):
+    """Contradictory turnover CSV/PDF accounts (via decorated filename or CSV preamble) must be rejected."""
+    dl_dir = tmp_path / "dl"
+    dl_dir.mkdir()
+    accounts = [
+        {
+            "index": 0,
+            "accountHash": "hash-555123400",
+            "productName": "AktivKonto",
+            "rel": "555123400",
+            "currency": "EUR",
+            "isZeroBalance": False,
+        }
+    ]
+
+    class _WrongTurnoverPage(_FakeDBPage):
+        def __init__(self, csv_fname: str, csv_bytes: bytes, pdf_fname: str) -> None:
+            super().__init__(dl_dir, accounts=accounts)
+            self._csv_fname = csv_fname
+            self._csv_bytes = csv_bytes
+            self._pdf_fname = pdf_fname
+
+        async def download(self, trigger, *, suffixes=(), timeout_s=30.0) -> Path:
+            if ".pdf" in suffixes:
+                p = self._tmp_dir / self._pdf_fname
+                p.write_bytes(b"%PDF-1.4 synthetic wrong account turnover pdf")
+                return p
+            p = self._tmp_dir / self._csv_fname
+            p.write_bytes(self._csv_bytes)
+            return p
+
+    # 1. Wrong account in decorated CSV filename (host sequence prefix + browser duplicate suffix).
+    res_csv_fn = asyncio.run(
+        api.run_async_fetch(
+            DeutscheBankProvider(),
+            _FakeHost(
+                _WrongTurnoverPage(
+                    "001-Kontoumsaetze_100_9998888_00_20261130 (1).csv",
+                    _make_synthetic_db_csv("100 9998888 00", "DE00100000000999888800"),
+                    "unused.pdf",
+                )
+            ),
+            FetchRequest(
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 30),
+                explicit_range=True,
+                artifacts=("csv",),
+            ),
+            stage_dir=tmp_path / "out_csv_fn",
+        )
+    )
+    assert res_csv_fn.ok is False
+    assert res_csv_fn.status == "error"
+    assert res_csv_fn.artifacts == ()
+    assert res_csv_fn.coverage["csv"]["exhausted"] is False
+    assert res_csv_fn.errors
+    joined_fn = " ".join(res_csv_fn.errors)
+    assert "9998888" not in joined_fn
+    assert "5551234" not in joined_fn
+    assert "Kontoumsaetze" not in joined_fn
+
+    # 2. Generic filename, wrong account in CSV preamble.
+    res_csv_body = asyncio.run(
+        api.run_async_fetch(
+            DeutscheBankProvider(),
+            _FakeHost(
+                _WrongTurnoverPage(
+                    "002-export (1).csv",
+                    _make_synthetic_db_csv("100 9998888 00", "DE00100000000999888800"),
+                    "unused.pdf",
+                )
+            ),
+            FetchRequest(
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 30),
+                explicit_range=True,
+                artifacts=("csv",),
+            ),
+            stage_dir=tmp_path / "out_csv_body",
+        )
+    )
+    assert res_csv_body.ok is False
+    assert res_csv_body.status == "error"
+    assert res_csv_body.artifacts == ()
+    assert res_csv_body.coverage["csv"]["exhausted"] is False
+    assert res_csv_body.errors
+    assert "9998888" not in " ".join(res_csv_body.errors)
+
+    # 3. Wrong sub-account (01 vs 00) in decorated turnover PDF filename.
+    res_pdf = asyncio.run(
+        api.run_async_fetch(
+            DeutscheBankProvider(),
+            _FakeHost(
+                _WrongTurnoverPage(
+                    "unused.csv",
+                    b"",
+                    "003-Kontoumsaetze_100_5551234_01_20261130 (2).pdf",
+                )
+            ),
+            FetchRequest(
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 30),
+                explicit_range=True,
+                artifacts=("pdf",),
+            ),
+            stage_dir=tmp_path / "out_pdf",
+        )
+    )
+    assert res_pdf.ok is False
+    assert res_pdf.status == "error"
+    assert res_pdf.artifacts == ()
+    assert res_pdf.coverage["pdf"]["exhausted"] is False
+    assert res_pdf.errors
+    assert "5551234" not in " ".join(res_pdf.errors)
+
+
+def test_deutsche_bank_positive_leading_zeros_decorators_and_card_behavior(tmp_path: Path):
+    """Leading zeros and filename decorators normalize cleanly; card_csv preserves linked-account behavior."""
+    dl_dir = tmp_path / "dl"
+    dl_dir.mkdir()
+    accounts = [
+        {
+            "index": 0,
+            "accountHash": "hash-555123400",
+            "productName": "AktivKonto",
+            "rel": "00555123400",
+            "currency": "EUR",
+            "isZeroBalance": False,
+        }
+    ]
+    cards = [
+        {
+            "index": 0,
+            "cardHash": "hash-card-7741",
+            "productName": "Deutsche Bank Card Virtual",
+            "rel": "7741",
+            "currency": "EUR",
+        }
+    ]
+
+    class _LeadingZeroAndCardPage(_FakeDBPage):
+        def __init__(self) -> None:
+            super().__init__(dl_dir, accounts=accounts, cards=cards)
+
+        async def download(self, trigger, *, suffixes=(), timeout_s=30.0) -> Path:
+            if ".pdf" in suffixes:
+                p = self._tmp_dir / "002-Kontoumsaetze_100_005551234_00_20261130 (2).pdf"
+                p.write_bytes(b"%PDF-1.4 synthetic matching turnover pdf")
+                return p
+            if "hash-card-7741" in self._hash:
+                p = self._tmp_dir / "003-Kartenumsaetze_7741_1 (1).csv"
+                p.write_bytes(_CARD_CSV_BYTES)
+                return p
+            p = self._tmp_dir / "001-Kontoumsaetze_100_005551234_00_20261130 (1).csv"
+            p.write_bytes(_make_synthetic_db_csv("100 005551234 00", "DE00100000000555123400"))
+            return p
+
+    res = asyncio.run(
+        api.run_async_fetch(
+            DeutscheBankProvider(),
+            _FakeHost(_LeadingZeroAndCardPage()),
+            FetchRequest(
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 30),
+                explicit_range=True,
+                artifacts=("csv", "pdf", "card_csv"),
+            ),
+            stage_dir=tmp_path / "out",
+        )
+    )
+    assert res.ok is True
+    assert res.status == "ok"
+    assert sorted(a.name for a in res.artifacts) == [
+        "deutsche-bank--rel-7741--card-turnovers_2026-11-01_to_2026-11-30.csv",
+        "deutsche-bank-de-555123400-aktivkonto-eur_2026-11-01_to_2026-11-30.csv",
+        "deutsche-bank-de-555123400-aktivkonto-eur_2026-11-01_to_2026-11-30.pdf",
+    ]
+    assert res.coverage["csv"]["exhausted"] is True
+    assert res.coverage["pdf"]["exhausted"] is True
+    assert res.coverage["card_csv"]["exhausted"] is True
+
+    retry = asyncio.run(api.run_async_fetch(
+        DeutscheBankProvider(), _FakeHost(_LeadingZeroAndCardPage()),
+        FetchRequest(
+            date(2026, 11, 1), date(2026, 11, 30), explicit_range=True,
+            artifacts=("csv", "pdf", "card_csv"), skip_existing=True,
+        ),
+        stage_dir=tmp_path / "out",
+    ))
+    assert retry.ok and {a.name for a in retry.artifacts} == {a.name for a in res.artifacts}
+
+
+def test_deutsche_bank_mixed_accounts_and_widening_retry_behavior(tmp_path: Path):
+    """Valid sibling accounts are retained on mismatch; widening retries still reject wrong-account exports."""
+    dl_dir = tmp_path / "dl"
+    dl_dir.mkdir()
+
+    # 1. Mixed accounts: Account 1 succeeds, Account 2 receives Account 1's CSV -> partial, Account 1 retained.
+    mixed_accounts = [
+        {
+            "index": 0,
+            "accountHash": "hash-555123400",
+            "productName": "AktivKonto",
+            "rel": "555123400",
+            "currency": "EUR",
+            "isZeroBalance": False,
+        },
+        {
+            "index": 1,
+            "accountHash": "hash-666234500",
+            "productName": "MaxBlue",
+            "rel": "666234500",
+            "currency": "EUR",
+            "isZeroBalance": False,
+        },
+    ]
+
+    class _MixedAccountsPage(_FakeDBPage):
+        def __init__(self) -> None:
+            super().__init__(dl_dir, accounts=mixed_accounts)
+
+        async def download(self, trigger, *, suffixes=(), timeout_s=30.0) -> Path:
+            self._dl_seq += 1
+            # Both accounts return 555123400's CSV (stale export for Account 2).
+            p = self._tmp_dir / f"{self._dl_seq:03d}-Kontoumsaetze_100_5551234_00_20261130 ({self._dl_seq}).csv"
+            p.write_bytes(_make_synthetic_db_csv("100 5551234 00", "DE00100000000555123400"))
+            return p
+
+    res_mixed = asyncio.run(
+        api.run_async_fetch(
+            DeutscheBankProvider(),
+            _FakeHost(_MixedAccountsPage()),
+            FetchRequest(
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 30),
+                explicit_range=True,
+                artifacts=("csv",),
+            ),
+            stage_dir=tmp_path / "out_mixed",
+        )
+    )
+    assert res_mixed.ok is False
+    assert res_mixed.status == "partial"
+    assert [a.name for a in res_mixed.artifacts] == [
+        "deutsche-bank-de-555123400-aktivkonto-eur_2026-11-01_to_2026-11-30.csv"
+    ]
+    assert res_mixed.coverage["csv"]["exhausted"] is False
+    assert res_mixed.coverage["csv"]["covered_from"] == ""
+    assert res_mixed.coverage["csv"]["covered_to"] == ""
+    assert res_mixed.errors
+    assert "6662345" not in " ".join(res_mixed.errors)
+    assert "5551234" not in " ".join(res_mixed.errors)
+
+    # 2. Widening retry: step 0 empty CSV for right account widens to step 1, which returns wrong account -> rejected.
+    class _WidenThenWrongPage(_FakeDBPage):
+        def __init__(self) -> None:
+            super().__init__(dl_dir, accounts=[mixed_accounts[0]])
+            self.calls = 0
+
+        async def download(self, trigger, *, suffixes=(), timeout_s=30.0) -> Path:
+            self.calls += 1
+            if self.calls == 1:
+                p = self._tmp_dir / "001-Kontoumsaetze_100_5551234_00_20261130.csv"
+                p.write_bytes(_make_synthetic_db_csv("100 5551234 00", "DE00100000000555123400", empty=True))
+                return p
+            p = self._tmp_dir / "002-Kontoumsaetze_100_9998888_00_20261130 (1).csv"
+            p.write_bytes(_make_synthetic_db_csv("100 9998888 00", "DE00100000000999888800"))
+            return p
+
+    widen_pg = _WidenThenWrongPage()
+    res_widen = asyncio.run(
+        api.run_async_fetch(
+            DeutscheBankProvider(),
+            _FakeHost(widen_pg),
+            FetchRequest(
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 30),
+                explicit_range=False,
+                artifacts=("csv",),
+            ),
+            stage_dir=tmp_path / "out_widen",
+        )
+    )
+    assert widen_pg.calls == 2
+    assert res_widen.ok is False
+    assert res_widen.status == "error"
+    assert res_widen.artifacts == ()
+    assert res_widen.coverage["csv"]["exhausted"] is False
+    assert res_widen.errors
+    assert "9998888" not in " ".join(res_widen.errors)
+
+
+def test_db_counterparty_iban_is_not_an_account_header():
+    from statement_fetch.providers.deutsche_bank import _extract_rels_from_db_csv_bytes
+
+    assert not _extract_rels_from_db_csv_bytes(
+        b"Date;Payee;IBAN\n2026-10-15;Synthetic;DE00100000000987654300\n"
+    )
+    assert _extract_rels_from_db_csv_bytes(
+        b'Konto;"Filial-/Kontonummer";"IBAN"\nExample;"100 1234567 00";"DE00100000000987654300"\n'
+    ) == {"123456700", "987654300"}
+
+
+@pytest.mark.parametrize("rel", ["", "555123400"])
+def test_db_repeat_with_identity_or_currency_resolved_from_csv(tmp_path: Path, rel: str):
+    accounts = [{
+        "index": 0, "accountHash": "synthetic", "productName": "AktivKonto",
+        "rel": rel, "currency": "CHF", "isZeroBalance": False,
+    }]
+    content = _make_synthetic_db_csv("100 5551234 00", "DE00100000000555123400")
+
+    class Page(_FakeDBPage):
+        async def download(self, trigger, *, suffixes=(), timeout_s=30.0) -> Path:
+            p = tmp_path / "001-Kontoumsaetze_100_5551234_00_20261130.csv"
+            p.write_bytes(content)
+            return p
+
+    def fetch():
+        return asyncio.run(api.run_async_fetch(
+            DeutscheBankProvider(), _FakeHost(Page(tmp_path, accounts=accounts)),
+            FetchRequest(date(2026, 11, 1), date(2026, 11, 30), artifacts=("csv",), skip_existing=True),
+            stage_dir=tmp_path / "out",
+        ))
+
+    first, retry = fetch(), fetch()
+    assert first.ok and retry.ok
+    assert first.artifacts[0].currency == retry.artifacts[0].currency == "EUR"
+    if not rel:
+        content = content.replace(b"Payment", b"Correction")
+        result = fetch()
+        assert not result.ok and not result.artifacts
+        assert b"Payment" in first.artifacts[0].path.read_bytes()

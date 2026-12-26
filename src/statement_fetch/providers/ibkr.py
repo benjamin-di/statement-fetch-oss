@@ -15,8 +15,11 @@ from __future__ import annotations
 import contextlib
 import re
 import time
+import zipfile
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
 
 from ..api import (
@@ -82,7 +85,392 @@ DEFAULT_IBKR_ARTIFACTS = ("tax-forms", "activity-statement-pdf")
 
 _NO_TAX_FORMS_PATTERN = r"\bno (?:tax )?(?:forms|documents|reports|statements)\b.{0,40}\b(?:available|found)\b"
 _TAX_PANEL = ".panel-body.tax-forms"
-_ACCOUNT_ID_RE = re.compile(r"\b([UDFA]\d{6,10})\b")
+_ACCOUNT_ID_PATTERN = r"(?<![A-Za-z0-9])((?:D[UFI]|[UDFIA])\d{6,10})(?![A-Za-z0-9])"
+_ACCOUNT_ID_RE = re.compile(_ACCOUNT_ID_PATTERN)
+_ACCOUNT_ID_CI_RE = re.compile(_ACCOUNT_ID_PATTERN, re.IGNORECASE)
+
+_HOST_PREFIX_RE = re.compile(r"^\d{3}-")
+_CHROME_DUP_SUFFIX_RE = re.compile(r"(?:[\s_]*\(\d+\))+$")
+
+_FN_DATE_RANGE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(20\d{2})-?(0[1-9]|1[0-2])-?(0[1-9]|[12]\d|3[01])"
+    r"[_-]"
+    r"(20\d{2})-?(0[1-9]|1[0-2])-?(0[1-9]|[12]\d|3[01])(?![A-Za-z0-9])"
+)
+_FN_MONTH_RANGE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(20\d{2})-?(0[1-9]|1[0-2])[_-](20\d{2})-?(0[1-9]|1[0-2])(?![A-Za-z0-9])"
+)
+_FN_YEAR_RANGE_RE = re.compile(r"(?<![A-Za-z0-9])(20\d{2})[_-](20\d{2})(?![A-Za-z0-9])")
+_FN_SINGLE_MONTH_RE = re.compile(r"(?<![A-Za-z0-9])(20\d{2})-?(0[1-9]|1[0-2])(?![A-Za-z0-9])")
+_FN_SINGLE_YEAR_RE = re.compile(r"(?<![A-Za-z0-9])(20\d{2})(?![A-Za-z0-9])")
+_TAX_MEMBER_ACCT_YEAR_RE = re.compile(
+    r"(?<![A-Za-z0-9])((?:D[UFI]|[UDFIA])\d{6,10})[._-](20\d{2})(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+_PDF_HEADER_MAX_PAGES = 2
+_PDF_HEADER_MAX_CHARS = 4000
+_PDF_HEADER_MAX_LINES = 50
+_ZIP_MAX_MEMBERS = 200
+
+_MONTH_NAMES = {
+    spelling: number
+    for number, name in enumerate(
+        "january february march april may june july august september october november december".split(), 1
+    )
+    for spelling in (name, name[:3])
+}
+_MONTH_NAMES["sept"] = 9
+_MONTH_TOKEN = "|".join(sorted(_MONTH_NAMES.keys(), key=len, reverse=True))
+_DASH_SEP = r"(?:\s*(?:[-–—]|\bto\b)\s*)"
+
+_HDR_ACTIVITY_RE = re.compile(r"\bActivity\s+Statement\b", re.IGNORECASE)
+_HDR_BODY_SECTION_RE = re.compile(
+    r"(?:^|\n)\s*(?:Net\s+Asset\s+Value|Change\s+in\s+NAV|Mark-to-Market|"
+    r"Realized\s*&\s*Unrealized|Cash\s+Report|Open\s+Positions|Trades|Transactions|"
+    r"Deposits\s*&\s*Withdrawals|Dividends|Withholding\s+Tax|Interest|Fees|"
+    r"Financial\s+Instrument\s+Information|Codes|Notes/Legal\s+Notes)\b",
+    re.IGNORECASE,
+)
+_HDR_PERIOD_LABEL_RE = re.compile(r"\b(?:Statement\s+)?Period\s*[:\-]\s*(.+)", re.IGNORECASE)
+_HDR_MDY_RANGE_RE = re.compile(
+    rf"\b({_MONTH_TOKEN})\.?\s+(\d{{1,2}}),?\s+(20\d{{2}}){_DASH_SEP}({_MONTH_TOKEN})\.?\s+(\d{{1,2}}),?\s+(20\d{{2}})\b",
+    re.IGNORECASE,
+)
+_HDR_DMY_RANGE_RE = re.compile(
+    rf"\b(\d{{1,2}})\s+({_MONTH_TOKEN})\.?,?\s+(20\d{{2}}){_DASH_SEP}(\d{{1,2}})\s+({_MONTH_TOKEN})\.?,?\s+(20\d{{2}})\b",
+    re.IGNORECASE,
+)
+_HDR_ISO_RANGE_RE = re.compile(
+    rf"\b(20\d{{2}})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01]){_DASH_SEP}(20\d{{2}})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b",
+    re.IGNORECASE,
+)
+_HDR_MONTH_YEAR_RE = re.compile(rf"\b({_MONTH_TOKEN})\.?,?\s+(20\d{{2}})\b", re.IGNORECASE)
+_HDR_ISO_MONTH_RE = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])\b")
+_HDR_BARE_YEAR_RE = re.compile(r"^(20\d{2})$")
+_HDR_SKIP_PERIOD_LINE_RE = re.compile(
+    r"^(?:Account\s+Information|Generated|Run\s+Date|Report\s+Date|Name\b|Account\b)",
+    re.IGNORECASE,
+)
+_HDR_ACCOUNT_RE = re.compile(
+    rf"^Account(?:[ \t]+(?:ID|Number|#))?[ \t]*[:\-]?\s*{_ACCOUNT_ID_PATTERN}",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+@dataclass(frozen=True)
+class _PeriodFact:
+    kind: Literal["monthly", "annual", "range", "year_only"]
+    month: str = ""
+    year: str = ""
+
+
+@dataclass(frozen=True)
+class _DownloadEvidenceCheck:
+    account_status: Literal["verified", "contradicted", "unknown"]
+    period_status: Literal["verified", "contradicted", "unknown"]
+    contradiction_sources: tuple[str, ...] = ()
+
+    @property
+    def contradicted(self) -> bool:
+        return self.account_status == "contradicted" or self.period_status == "contradicted"
+
+    @property
+    def verified(self) -> bool:
+        return self.account_status == "verified" and self.period_status == "verified"
+
+
+def _normalize_download_stem(name: str) -> str:
+    """Strip host `NNN-` prefix, file extension, and Chrome ` (N)` duplicate suffixes."""
+    base = _HOST_PREFIX_RE.sub("", Path(name).name)
+    stem = Path(base).stem if Path(base).suffix else base
+    return _CHROME_DUP_SUFFIX_RE.sub("", stem).strip()
+
+
+def _extract_unique_account_id(text: str) -> str | None:
+    found = {m.group(1).upper() for m in _ACCOUNT_ID_CI_RE.finditer(text or "")}
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _period_fact_from_dates(start: date, end: date) -> _PeriodFact | None:
+    if end < start:
+        return None
+    if start.year != end.year:
+        return _PeriodFact("range")
+    year = str(start.year)
+    if start.month == end.month:
+        return _PeriodFact("monthly", month=start.strftime("%Y-%m"), year=year)
+    if (start.month, start.day) == (1, 1) and (end.month, end.day) == (12, 31):
+        return _PeriodFact("annual", year=year)
+    return _PeriodFact("range", year=year)
+
+
+def _extract_period_from_filename(stem: str) -> _PeriodFact | None:
+    if not stem:
+        return None
+    m_dr = _FN_DATE_RANGE_RE.search(stem)
+    if m_dr:
+        try:
+            d1 = date(int(m_dr.group(1)), int(m_dr.group(2)), int(m_dr.group(3)))
+            d2 = date(int(m_dr.group(4)), int(m_dr.group(5)), int(m_dr.group(6)))
+        except ValueError:
+            return None
+        return _period_fact_from_dates(d1, d2)
+
+    # Full date ranges above describe the report. A lone ISO date can
+    # instead be the generation date, including immediately after a tax year.
+    stem = re.sub(r"(?<!\d)20\d{2}-\d{2}-\d{2}(?!\d)", " ", stem)
+    m_mr = _FN_MONTH_RANGE_RE.search(stem)
+    if m_mr:
+        y1, mo1, y2, mo2 = m_mr.group(1), m_mr.group(2), m_mr.group(3), m_mr.group(4)
+        if (y1, mo1) == (y2, mo2):
+            return _PeriodFact(kind="monthly", month=f"{y1}-{mo1}", year=y1)
+        if y1 == y2 and mo1 == "01" and mo2 == "12":
+            return _PeriodFact("annual", year=y1)
+        return _PeriodFact(kind="range", year=y1 if y1 == y2 else "")
+
+    m_yr = _FN_YEAR_RANGE_RE.search(stem)
+    if m_yr:
+        y1, y2 = m_yr.group(1), m_yr.group(2)
+        if y1 == y2:
+            return _PeriodFact(kind="annual", year=y1)
+        return _PeriodFact(kind="range")
+
+    # A lone timestamp on a generic download can be its generation date.
+    if not _ACCOUNT_ID_CI_RE.search(stem) and not re.search(r"(?i)activity|statement|tax", stem):
+        return None
+    months = set(_FN_SINGLE_MONTH_RE.findall(stem))
+    if len(months) > 1:
+        return None
+    if months:
+        y1, mo1 = months.pop()
+        return _PeriodFact(kind="monthly", month=f"{y1}-{mo1}", year=y1)
+
+    years = {m.group(1) for m in _FN_SINGLE_YEAR_RE.finditer(stem)}
+    if len(years) == 1:
+        return _PeriodFact(kind="year_only", year=next(iter(years)))
+    return None
+
+
+def _parse_header_period_text(text: str) -> _PeriodFact | None:
+    cleaned = " ".join((text or "").split()).strip(" -–—:")
+    if not cleaned:
+        return None
+
+    m_mdy = _HDR_MDY_RANGE_RE.search(cleaned)
+    if m_mdy:
+        try:
+            d1 = date(int(m_mdy.group(3)), _MONTH_NAMES[m_mdy.group(1).lower()], int(m_mdy.group(2)))
+            d2 = date(int(m_mdy.group(6)), _MONTH_NAMES[m_mdy.group(4).lower()], int(m_mdy.group(5)))
+        except (ValueError, KeyError):
+            return None
+        return _period_fact_from_dates(d1, d2)
+
+    m_dmy = _HDR_DMY_RANGE_RE.search(cleaned)
+    if m_dmy:
+        try:
+            d1 = date(int(m_dmy.group(3)), _MONTH_NAMES[m_dmy.group(2).lower()], int(m_dmy.group(1)))
+            d2 = date(int(m_dmy.group(6)), _MONTH_NAMES[m_dmy.group(5).lower()], int(m_dmy.group(4)))
+        except (ValueError, KeyError):
+            return None
+        return _period_fact_from_dates(d1, d2)
+
+    m_iso = _HDR_ISO_RANGE_RE.search(cleaned)
+    if m_iso:
+        try:
+            d1 = date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+            d2 = date(int(m_iso.group(4)), int(m_iso.group(5)), int(m_iso.group(6)))
+        except ValueError:
+            return None
+        return _period_fact_from_dates(d1, d2)
+
+    m_my = _HDR_MONTH_YEAR_RE.fullmatch(cleaned)
+    if m_my:
+        mo = _MONTH_NAMES.get(m_my.group(1).lower())
+        if mo is not None:
+            yr = m_my.group(2)
+            return _PeriodFact(kind="monthly", month=f"{yr}-{mo:02d}", year=yr)
+
+    m_im = _HDR_ISO_MONTH_RE.fullmatch(cleaned)
+    if m_im:
+        return _PeriodFact(kind="monthly", month=f"{m_im.group(1)}-{m_im.group(2)}", year=m_im.group(1))
+
+    m_yr = _HDR_BARE_YEAR_RE.fullmatch(cleaned)
+    if m_yr:
+        return _PeriodFact(kind="annual", year=m_yr.group(1))
+    return None
+
+
+def _extract_activity_pdf_header_facts(path: Path) -> tuple[str | None, _PeriodFact | None]:
+    """Bounded pypdf read of authoritative Activity Statement header fields only."""
+    try:
+        from pypdf import PdfReader
+
+        reader = PdfReader(str(path))
+        pages = reader.pages[:_PDF_HEADER_MAX_PAGES]
+    except Exception:
+        return None, None
+
+    page_text = ""
+    for page in pages:
+        try:
+            txt = (page.extract_text() or "")[:_PDF_HEADER_MAX_CHARS]
+        except Exception:
+            continue
+        if _HDR_ACTIVITY_RE.search(txt):
+            page_text = txt
+            break
+    if not page_text:
+        return None, None
+
+    m_title = _HDR_ACTIVITY_RE.search(page_text)
+    if not m_title:
+        return None, None
+
+    header_slice = page_text[m_title.start() :]
+    m_body = _HDR_BODY_SECTION_RE.search(header_slice)
+    if m_body:
+        header_slice = header_slice[: m_body.start()]
+    lines = [ln.strip() for ln in header_slice.splitlines()][:_PDF_HEADER_MAX_LINES]
+    header_text = "\n".join(lines)
+
+    # Extract authoritative period from Activity Statement title/sub-lines or explicit Period label.
+    period_fact: _PeriodFact | None = None
+    first_line_tail = _HDR_ACTIVITY_RE.sub("", lines[0], count=1).strip() if lines else ""
+    if first_line_tail:
+        period_fact = _parse_header_period_text(first_line_tail)
+    if period_fact is None:
+        non_empty_after_title = [ln for ln in lines[1:] if ln][:3]
+        for ln in non_empty_after_title:
+            if _HDR_SKIP_PERIOD_LINE_RE.match(ln):
+                break
+            parsed = _parse_header_period_text(ln)
+            if parsed is not None:
+                period_fact = parsed
+                break
+    if period_fact is None:
+        m_pl = _HDR_PERIOD_LABEL_RE.search(header_text)
+        if m_pl:
+            period_fact = _parse_header_period_text(m_pl.group(1))
+
+    match = _HDR_ACCOUNT_RE.search(header_text)
+    return (match[1].upper() if match else None), period_fact
+
+
+def _compare_period_fact(
+    fact: _PeriodFact | None,
+    *,
+    expected_period: str,
+    cadence: Literal["monthly", "annual"],
+) -> Literal["verified", "contradicted", "unknown"]:
+    if fact is None:
+        return "unknown"
+    if cadence == "monthly":
+        expected_year = expected_period[:4]
+        if fact.kind == "monthly":
+            return "verified" if fact.month == expected_period else "contradicted"
+        if fact.kind in ("annual", "range"):
+            return "contradicted"
+        if fact.year and fact.year != expected_year:
+            return "contradicted"
+        return "unknown"
+    if fact.kind in ("annual", "year_only"):
+        return "verified" if fact.year == expected_period else "contradicted"
+    if fact.kind == "monthly":
+        return "contradicted"
+    if fact.year == expected_period:
+        # A newly opened account can have a partial first year.
+        return "unknown"
+    return "contradicted"
+
+
+_Status = Literal["verified", "contradicted", "unknown"]
+
+
+def _check_evidence(
+    expected_rel: str,
+    expected_period: str,
+    cadence: Literal["monthly", "annual"],
+    facts: list[tuple[str, str | None, _PeriodFact | None]],
+) -> _DownloadEvidenceCheck:
+    account: _Status = "unknown"
+    period: _Status = "unknown"
+    sources: list[str] = []
+    for source, rel, fact in facts:
+        if rel and expected_rel and account != "contradicted":
+            account = "verified" if rel == expected_rel.upper() else "contradicted"
+            if account == "contradicted":
+                sources.append(source)
+        status = _compare_period_fact(fact, expected_period=expected_period, cadence=cadence)
+        if status == "contradicted":
+            sources.append(source)
+            period = status
+        elif period == "unknown":
+            period = status
+    return _DownloadEvidenceCheck(account, period, tuple(dict.fromkeys(sources)))
+
+
+def _filename_facts(path: Path) -> tuple[str, str | None, _PeriodFact | None]:
+    stem = _normalize_download_stem(path.name)
+    return "filename", _extract_unique_account_id(stem), _extract_period_from_filename(stem)
+
+
+def _check_activity_pdf_download(
+    path: Path,
+    *,
+    expected_rel: str,
+    expected_period: str,
+    cadence: Literal["monthly", "annual"],
+) -> _DownloadEvidenceCheck:
+    return _check_evidence(
+        expected_rel, expected_period, cadence,
+        [_filename_facts(path), ("pdf_header", *_extract_activity_pdf_header_facts(path))],
+    )
+
+
+def _check_tax_zip_download(
+    path: Path,
+    *,
+    expected_rel: str,
+    expected_year: str,
+) -> _DownloadEvidenceCheck:
+    facts = [_filename_facts(path)]
+    # IBKR names tax forms <account>.<year>.<type>.<ext>. A year on an
+    # auxiliary file (instructions, release notes) is not a tax year.
+    try:
+        with zipfile.ZipFile(path) as zf:
+            for info in zf.infolist()[:_ZIP_MAX_MEMBERS]:
+                name = info.filename.replace("\\", "/")
+                base = Path(name).name
+                if info.is_dir() or name.startswith("__MACOSX/") or base.startswith("."):
+                    continue
+                for match in _TAX_MEMBER_ACCT_YEAR_RE.finditer(base):
+                    facts.append(("zip_members", match[1].upper(), _PeriodFact("annual", year=match[2])))
+    except (OSError, ValueError, zipfile.BadZipFile):
+        pass  # validate_zip still checks the archive before publication.
+    return _check_evidence(expected_rel, expected_year, "annual", facts)
+
+
+def _record_download_contradiction(
+    stage: Stage,
+    artifact_id: str,
+    period_tag: str,
+    check: _DownloadEvidenceCheck,
+) -> None:
+    acct_bad = check.account_status == "contradicted"
+    period_bad = check.period_status == "contradicted"
+    sources = ",".join(check.contradiction_sources) or "download"
+    if acct_bad and period_bad:
+        reason = f"identity_mismatch:{period_tag}"
+        detail = f"downloaded file contradicts selected account and requested period ({sources})"
+    elif acct_bad:
+        reason = f"account_mismatch:{period_tag}"
+        detail = f"downloaded file contradicts selected account ({sources})"
+    else:
+        reason = f"period_mismatch:{period_tag}"
+        detail = f"downloaded file period contradicts requested period ({sources})"
+    stage.skip(artifact_id, reason, exhausted=False)
+    stage.error(f"{artifact_id} {period_tag}: {detail}", artifact_id=artifact_id)
 
 
 def _iter_completed_months(start_date: date, end_date: date, *, today: date | None = None) -> list[tuple[int, int]]:
@@ -397,10 +785,14 @@ class IbkrProvider:
         for yr in years_to_check:
             yr_str = str(yr)
             dest_name = _ibkr_filename("tax-forms", yr_str, ".zip", rel=rel)
+            if not available_years and not none_stated:
+                stage.skip("tax-forms", f"year-list-not-loaded:{yr_str}", exhausted=False)
+                had_error = True
+                continue
             if stage.skip_known_existing("tax-forms", dest_name):
                 continue
             meta = {"rel": rel} if rel else {}
-            if req.skip_existing and stage.reuse_existing(
+            if req.skip_existing and stage._reuse_from_manifest(
                 dest_name,
                 artifact_id="tax-forms",
                 kind="tax-forms",
@@ -410,10 +802,6 @@ class IbkrProvider:
                 validator=validate_zip,
                 content_addressed=True,
             ) is not None:
-                continue
-            if not available_years and not none_stated:
-                stage.skip("tax-forms", f"year-list-not-loaded:{yr_str}", exhausted=False)
-                had_error = True
                 continue
             if yr_str not in available_years:
                 stage.skip("tax-forms", f"year-unavailable:{yr_str}", exhausted=True)
@@ -429,7 +817,7 @@ class IbkrProvider:
                         sel.value = opt.value;
                         sel.dispatchEvent(new Event('input', { bubbles: true }));
                         sel.dispatchEvent(new Event('change', { bubbles: true }));
-                        return true;
+                        return sel.value === opt.value;
                     }""",
                     yr_str,
                 )
@@ -485,6 +873,12 @@ class IbkrProvider:
                 had_error = True
                 continue
 
+            check = _check_tax_zip_download(dl, expected_rel=rel, expected_year=yr_str)
+            if check.contradicted:
+                _record_download_contradiction(stage, "tax-forms", yr_str, check)
+                had_error = True
+                continue
+
             stage.add(
                 dl,
                 artifact_id="tax-forms",
@@ -492,7 +886,8 @@ class IbkrProvider:
                 period=yr_str,
                 filename=dest_name,
                 scope="account",
-                meta=meta,
+                reuse_on_collision=False,
+                meta={**meta, "identity_policy": "source-v1"},
                 validator=validate_zip,
                 content_addressed=True,
             )
@@ -564,7 +959,7 @@ class IbkrProvider:
     async def _select_modal_period(self, page: Page, period_value: str, option_pattern: str) -> list[str]:
         deadline = time.monotonic() + 12.0
         while time.monotonic() < deadline:
-            await page.evaluate(
+            selected = await page.evaluate(
                 """(val) => {
                     const sel = document.querySelector('.modal select[ng-model="ctrl.period"]');
                     if (!sel) return false;
@@ -578,6 +973,8 @@ class IbkrProvider:
                 period_value,
             )
             await page.sleep(0.4)
+            if not selected:
+                continue
             opts = list(
                 await page.evaluate(
                     """(pat) => {
@@ -595,6 +992,21 @@ class IbkrProvider:
             if opts:
                 return opts
         return []
+
+    async def _select_modal_report_date(self, page: Page, opt_val: str) -> bool:
+        return bool(
+            await page.evaluate(
+                """(val) => {
+                    const sel = document.querySelector('.modal select[ng-model="ctrl.reportDate"], .modal select[name="reportDate"]');
+                    if (!sel) return false;
+                    sel.value = val;
+                    sel.dispatchEvent(new Event('input', { bubbles: true }));
+                    sel.dispatchEvent(new Event('change', { bubbles: true }));
+                    return sel.value === val;
+                }""",
+                opt_val,
+            )
+        )
 
     async def _fetch_activity_pdfs(
         self,
@@ -614,6 +1026,7 @@ class IbkrProvider:
             stage.skip(artifact_id, "not-issued:current-period", exhausted=False)
             stage.record_coverage(artifact_id, exhausted=False, truncated_reason="not_issued")
             return
+        cadence: Literal["monthly", "annual"] = "annual" if period_value == "string:YEARLY" else "monthly"
         await self._switch_tab(page, "Statements")
         await self._open_activity_modal(page)
         had_error = False
@@ -622,9 +1035,13 @@ class IbkrProvider:
             meta = {"rel": rel} if rel else {}
             for opt_val, period_tag in targets:
                 dest_name = _ibkr_filename(kind, period_tag, ".pdf", rel=rel)
+                if not available_opts:
+                    stage.skip(artifact_id, f"period-list-not-loaded:{period_tag}", exhausted=False)
+                    had_error = True
+                    continue
                 if stage.skip_known_existing(artifact_id, dest_name):
                     continue
-                if req.skip_existing and stage.reuse_existing(
+                if req.skip_existing and stage._reuse_from_manifest(
                     dest_name,
                     artifact_id=artifact_id,
                     kind=kind,
@@ -635,10 +1052,6 @@ class IbkrProvider:
                     content_addressed=False,
                 ) is not None:
                     continue
-                if not available_opts:
-                    stage.skip(artifact_id, f"period-list-not-loaded:{period_tag}", exhausted=False)
-                    had_error = True
-                    continue
                 if opt_val not in available_opts:
                     stage.skip(artifact_id, f"period-unavailable:{period_tag}", exhausted=True)
                     continue
@@ -648,27 +1061,23 @@ class IbkrProvider:
                     await self._open_activity_modal(page)
                     await self._select_modal_period(page, period_value, option_pattern)
 
-                selected = bool(
-                    await page.evaluate(
-                        """(val) => {
-                            const sel = document.querySelector('.modal select[ng-model="ctrl.reportDate"], .modal select[name="reportDate"]');
-                            if (!sel) return false;
-                            sel.value = val;
-                            sel.dispatchEvent(new Event('input', { bubbles: true }));
-                            sel.dispatchEvent(new Event('change', { bubbles: true }));
-                            return true;
-                        }""",
-                        opt_val,
-                    )
-                )
-                if not selected:
+                if not await self._select_modal_report_date(page, opt_val):
                     stage.skip(artifact_id, f"period-select-failed:{period_tag}", exhausted=False)
                     had_error = True
                     continue
                 await page.sleep(0.5)
 
                 dl: Path | None = None
-                for _attempt in range(2):
+                select_failed = False
+                for attempt in range(2):
+                    if attempt > 0:
+                        if not await self._activity_modal_visible(page):
+                            await self._open_activity_modal(page)
+                        await self._select_modal_period(page, period_value, option_pattern)
+                        if not await self._select_modal_report_date(page, opt_val):
+                            select_failed = True
+                            break
+                        await page.sleep(0.5)
                     try:
                         dl = await page.download(
                             Click(
@@ -681,12 +1090,26 @@ class IbkrProvider:
                         break
                     except DownloadTimeoutError:
                         dl = None
-                        await page.sleep(1.5)
-                        if not await self._activity_modal_visible(page):
-                            await self._open_activity_modal(page)
+                        if attempt == 0:
+                            await page.sleep(1.5)
+                if select_failed:
+                    stage.skip(artifact_id, f"period-select-failed:{period_tag}", exhausted=False)
+                    had_error = True
+                    continue
                 if dl is None:
                     stage.skip(artifact_id, f"download_timeout:{period_tag}", exhausted=False)
                     stage.error(f"{artifact_id} {period_tag}: download_timeout", artifact_id=artifact_id)
+                    had_error = True
+                    continue
+
+                check = _check_activity_pdf_download(
+                    dl,
+                    expected_rel=rel,
+                    expected_period=period_tag,
+                    cadence=cadence,
+                )
+                if check.contradicted:
+                    _record_download_contradiction(stage, artifact_id, period_tag, check)
                     had_error = True
                     continue
 
@@ -697,7 +1120,8 @@ class IbkrProvider:
                     period=period_tag,
                     filename=dest_name,
                     scope="account",
-                    meta=meta,
+                    reuse_on_collision=False,
+                    meta={**meta, "identity_policy": "source-v1"},
                     validator=validate_pdf,
                     content_addressed=False,
                 )

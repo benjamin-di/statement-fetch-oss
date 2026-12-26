@@ -23,6 +23,17 @@ Run `statement-fetch providers` to list installed providers and `statement-fetch
 
 - `region` (default: `global`, choices: `global`, `us`, `hk`, `ie`, `uk`, `ca`, `au`, `sg`, `jp`): Regional IBKR entity portal to open for login. Set this to the regional entity where your account is domiciled so IBKR does not hand off the session to another domain mid-login.
 
+IBKR checks recognizable account and period information in filenames, activity
+statement headers and tax form names inside ZIPs. PDF header checks require
+the `pdf` extra (included with `playwright`). Unreadable or missing identity
+fields provide no confirmation. Review those files before relying on them.
+
+For IBKR and Deutsche Bank turnover exports, `--skip-existing` checks the
+previous manifest, account, period and file digest. A conflict leaves the
+originals in place. Keep the folder and retry in a fresh one. When a run
+returns partial results after a local conflict, use the manifest path it
+reports for the successful files.
+
 ### Monthly activity statements
 
 For one monthly PDF, choose a completed month and your account’s region.

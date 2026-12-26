@@ -488,6 +488,8 @@ class Stage:
             stage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(stage_dir, 0o700)
             self.root = stage_dir.resolve()
+        self._preserve_receipt = False
+        self._previous_downloads: dict[str, dict[str, Any]] | None = None
         self._artifacts: list[Artifact] = []
         self._skipped: list[dict[str, str]] = []
         self._errors: list[str] = []
@@ -802,6 +804,9 @@ class Stage:
             raise FileNotFoundError(f"Source artifact not found: {src}")
         safe_name = sanitize_filename(filename or src_path.name)
         raw_dest = self.root / safe_name
+        if self._skip_existing and not reuse_on_collision and (raw_dest.is_symlink() or raw_dest.exists()):
+            if meta and meta.get("identity_policy") == "source-v1":
+                raise self._receipt_conflict(artifact_id)
         if raw_dest.is_symlink():
             raise ValueError(f"Refusing to stage over symlink destination: {safe_name!r}")
         dest = raw_dest.resolve()
@@ -915,6 +920,92 @@ class Stage:
             self._errored_artifacts.add(artifact_id)
             self._errors.append(f"{safe_name}: {val.error or 'validation failed'}")
         return art
+
+    def _receipt_conflict(self, artifact_id: str) -> ValueError:
+        self._preserve_receipt = True
+        self.skip(artifact_id, "local_receipt_conflict", exhausted=False)
+        self.record_coverage(artifact_id, exhausted=False, truncated_reason="local_receipt_conflict")
+        return ValueError("Cannot confirm the existing download. Keep it and use a fresh output folder.")
+
+    def _reuse_from_manifest(
+        self,
+        filename: str,
+        *,
+        artifact_id: str,
+        kind: str,
+        period: str,
+        scope: Literal["account", "one"],
+        meta: Mapping[str, str],
+        currency: str = "",
+        downloaded: Path | None = None,
+        validator: ValidatorFn | None = None,
+        content_addressed: bool | None = None,
+    ) -> Artifact | None:
+        """Only reuse bytes recorded after the provider started checking source identity.
+
+        The policy marker says which checks ran, not that every format exposed an
+        account and period. A renamed file or a legacy receipt is not sufficient.
+        """
+        filename = sanitize_filename(filename)
+        dest = self.root / filename
+        if dest.is_symlink():
+            raise self._receipt_conflict(artifact_id)
+        if not dest.exists():
+            return None
+        if not dest.is_file() or not meta.get("rel"):
+            raise self._receipt_conflict(artifact_id)
+        if self._previous_downloads is None:
+            receipt = self.root / "manifest.json"
+            if receipt.is_symlink() or not receipt.is_file():
+                raise self._receipt_conflict(artifact_id)
+            try:
+                _, payload = load_manifest(receipt)
+            except (OSError, ValueError):
+                raise self._receipt_conflict(artifact_id) from None
+            if payload.get("provider") != self.provider_id:
+                raise self._receipt_conflict(artifact_id)
+            entries: dict[str, dict[str, Any]] = {}
+            for item in payload["artifacts"]:
+                name = item.get("name") if isinstance(item, dict) else None
+                if not isinstance(name, str) or name in entries:
+                    raise self._receipt_conflict(artifact_id)
+                entries[name] = item
+            self._previous_downloads = entries
+        entry = self._previous_downloads.get(filename, {})
+        digest = entry.get("sha256")
+        previous = entry.get("meta")
+        if (
+            entry.get("provider") != self.provider_id or entry.get("path") != filename
+            or entry.get("valid") is not True or entry.get("artifact_id") != artifact_id
+            or entry.get("period") != period or entry.get("kind") != kind
+            or entry.get("scope") != scope or entry.get("rel") != meta["rel"]
+            or not isinstance(previous, dict) or previous.get("identity_policy") != "source-v1"
+            or any(
+                previous.get(k, "") != meta.get(k, "")
+                for k in ("rel", "account_ref", "mask", "product", "source_account_digest")
+            )
+            or any(entry.get(k, "") != meta.get(k, "") for k in ("account_ref", "mask", "product"))
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            raise self._receipt_conflict(artifact_id)
+        # A name known only after download cannot justify discarding changed bytes.
+        if downloaded is not None and (downloaded.is_symlink() or sha256_file(downloaded) != digest):
+            raise self._receipt_conflict(artifact_id)
+        if currency and entry.get("currency") != currency:
+            # A CSV can explicitly report a different currency from the overview.
+            # Accept only the currency confirmed by the previously recorded bytes.
+            observed = validator(dest).currency if validator is not None else ""
+            if not observed or observed != entry.get("currency"):
+                raise self._receipt_conflict(artifact_id)
+            currency = observed
+        artifact = self.reuse_existing(
+            filename, artifact_id=artifact_id, kind=kind, period=period, scope=scope,
+            meta={**meta, "identity_policy": "source-v1"}, currency=currency,
+            validator=validator, content_addressed=content_addressed, expected_sha256=digest,
+        )
+        if artifact is None:
+            raise self._receipt_conflict(artifact_id)
+        return artifact
 
     def reuse_existing(
         self,
@@ -1511,7 +1602,10 @@ class Stage:
         requested_artifacts: tuple[str, ...] | list[str] | None = None,
         diagnostics: dict[str, Any] | None = None,
     ) -> Path:
-        manifest_path = self.root / "manifest.json"
+        # A partial result must not replace the evidence needed to resolve a local conflict.
+        manifest_path = self.root / (
+            f"manifest.partial-{secrets.token_hex(8)}.json" if self._preserve_receipt else "manifest.json"
+        )
         payload = self.to_manifest_payload(
             timings_s=timings_s,
             period_start=period_start,
