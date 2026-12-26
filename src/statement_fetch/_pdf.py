@@ -237,34 +237,37 @@ def _apply_linux_limits(max_memory_bytes: int, timeout_s: float) -> None:
 
 
 def _apply_pypdf_stream_limits() -> None:
-    import pypdf.filters as filters
+    from pypdf import get_configuration, overwrite_configuration
 
-    for attr in (
-        "FLATE_MAX_BUFFER_SIZE",
-        "JBIG2_MAX_OUTPUT_LENGTH",
-        "LZW_MAX_OUTPUT_LENGTH",
-        "MAX_ARRAY_BASED_STREAM_OUTPUT_LENGTH",
-        "MAX_DECLARED_STREAM_LENGTH",
-        "RUN_LENGTH_MAX_OUTPUT_LENGTH",
-        "ZLIB_MAX_OUTPUT_LENGTH",
+    # This process handles one PDF. Keep any stricter parser defaults in effect.
+    config = get_configuration()
+    limits = {}
+    for field in (
+        "maximum_declared_stream_length",
+        "array_based_stream_maximum_output_length",
+        "image_maximum_buffer_size",
+        "jbig2_maximum_output_length",
+        "lzw_maximum_output_length",
+        "run_length_maximum_output_length",
+        "zlib_maximum_output_length",
+        "brotli_maximum_output_length",
+        "ascii85_maximum_output_length",
     ):
-        cur = getattr(filters, attr, None)
-        if isinstance(cur, int) and cur > DEFAULT_MAX_STREAM_BYTES:
-            setattr(filters, attr, DEFAULT_MAX_STREAM_BYTES)
+        current = getattr(config, field, None)
+        if isinstance(current, int) and current > DEFAULT_MAX_STREAM_BYTES:
+            limits[field] = DEFAULT_MAX_STREAM_BYTES
+    overwrite_configuration(config, **limits)
 
 
 def _open_reader(path: Path) -> Any:
     from pypdf import PdfReader
 
-    try:
-        return PdfReader(
-            str(path),
-            strict=False,
-            root_object_recovery_limit=_ROOT_RECOVERY_LIMIT,
-            xref_stream_maximum_entries=_XREF_STREAM_MAX_ENTRIES,
-        )
-    except TypeError:
-        return PdfReader(str(path), strict=False)
+    return PdfReader(
+        str(path),
+        strict=False,
+        root_object_recovery_limit=_ROOT_RECOVERY_LIMIT,
+        xref_stream_maximum_entries=_XREF_STREAM_MAX_ENTRIES,
+    )
 
 
 def _deref(obj: Any) -> Any:
@@ -541,11 +544,7 @@ def _inspect_in_worker(request: dict[str, Any]) -> dict[str, Any]:
     _apply_linux_limits(max_memory_bytes, timeout_s)
 
     try:
-        from pypdf import errors
-        from pypdf.errors import DependencyError, PyPdfError
-
-        # pypdf 5 predates the dedicated stream limit exception.
-        LimitReachedError = getattr(errors, "LimitReachedError", OverflowError)
+        from pypdf.errors import DependencyError, LimitReachedError, PyPdfError
     except ImportError:
         return {"valid": False, "restricted": False, "error": "PDF parser unavailable"}
 

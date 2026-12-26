@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.39.0] - 2026-12-27
+
+### Changed
+- Use pypdf 7.4.2 or later in the 7.x series for PDF validation and text extraction. Apply stream limits through the supported configuration API and respect stricter parser settings.
+- Keep the pdf and playwright installation extras available. The base installation includes the PDF parser.
+
+### Upgrade
+- Action required: If your environment pins pypdf below 7.4.2, update the pin or install statement-fetch in a separate environment.
+- Rollback: Compatible with 2.38.0. Reinstall statement-fetch 2.38.0 with its pypdf dependency below 7. Existing archives and receipt files are unchanged.
+
 ## [2.38.0] - 2026-12-27
 
 ### Added

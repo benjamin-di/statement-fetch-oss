@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "statement-fetch"
-version = "2.38.0"
+version = "2.39.0"
 description = "Download statements, transaction CSVs and tax documents from PayPal, Interactive Brokers, Deutsche Bank and Revolut with a Python CLI."
 keywords = ["bank statements", "transaction history", "personal finance", "PayPal", "IBKR", "Deutsche Bank", "Revolut"]
 readme = "README.md"
@@ -20,7 +20,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
 ]
-dependencies = ["pypdf>=5,<7"]
+dependencies = ["pypdf>=7.4.2,<8"]
 
 [project.urls]
 Homepage = "https://github.com/benjamin-di/statement-fetch-oss"
@@ -30,12 +30,9 @@ Changelog = "https://github.com/benjamin-di/statement-fetch-oss/blob/main/CHANGE
 Issues = "https://github.com/benjamin-di/statement-fetch-oss/issues"
 
 [project.optional-dependencies]
-pdf = [
-    "pypdf>=5,<7",
-]
+pdf = []  # Compatibility extra. PDF support is included in the base package.
 playwright = [
     "playwright>=1.52,<2",
-    "pypdf>=5,<7",
 ]
 
 [project.scripts]

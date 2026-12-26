@@ -6,6 +6,7 @@ import secrets
 import logging
 import struct
 import sys
+import zlib
 from pathlib import Path
 
 import pytest
@@ -167,6 +168,21 @@ def _build_raw_pdf(objects: list[bytes], trailer_extra: bytes = b"") -> bytes:
 # ---------------------------------------------------------------------------
 # Valid PDF acceptance (text, tiny/blank, scan/image-only, multi-page)
 # ---------------------------------------------------------------------------
+
+
+def test_pdf_stream_limits_cap_decoding_without_relaxing_stricter_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pypdf import apply_configuration
+    from pypdf.errors import LimitReachedError
+    from pypdf.filters import FlateDecode
+
+    monkeypatch.setattr(_pdf, "DEFAULT_MAX_STREAM_BYTES", 128)
+    for configured, expected in [(512, 128), (64, 64)]:
+        with apply_configuration(zlib_maximum_output_length=configured):
+            _pdf._apply_pypdf_stream_limits()
+            data = b"x" * (expected - 1)
+            assert FlateDecode.decode(zlib.compress(data)) == data
+            with pytest.raises(LimitReachedError):
+                FlateDecode.decode(zlib.compress(b"x" * (expected + 1)))
 
 
 def test_validate_pdf_accepts_valid_text_pdf(tmp_path: Path) -> None:
