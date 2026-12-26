@@ -2978,3 +2978,44 @@ def test_cli_include_gated_history_explicit_opt_in(tmp_path: Path, monkeypatch, 
     _ = capsys.readouterr()
 
     assert seen_flags == [False, True]
+
+
+@pytest.mark.parametrize("failure", ["error", "unresolved_row"])
+def test_delivering_one_row_cannot_establish_scan_bounds(tmp_path: Path, failure: str) -> None:
+    stage = api.Stage("example-bank", stage_dir=tmp_path)
+    stage.add_bytes(SAMPLE_CSV, artifact_id="csv", kind="statement", period="2026-11", filename="latest.csv")
+    if failure == "error":
+        stage.error("download failed", artifact_id="csv")
+    else:
+        stage.skip("csv", failure, exhausted=False)
+    manifest = stage.to_manifest_payload(
+        requested_artifacts=("csv",), period_start=date(2026, 3, 1), period_end=date(2026, 11, 30),
+    )
+    assert manifest["status"] == "partial"
+    assert len(manifest["artifacts"]) == 1
+    evidence = manifest["coverage"]["csv"]
+    assert not evidence["exhausted"]
+    assert evidence["covered_from"] == evidence["covered_to"] == ""
+
+
+def test_listing_evidence_scopes_uncertainty_and_retains_real_scan_limit(tmp_path: Path) -> None:
+    stage = api.Stage("example-bank", stage_dir=tmp_path)
+    stage.record_listing_coverage(
+        "pdf", date(2026, 1, 1), date(2026, 11, 30), account_refs=["111111", "222222"],
+        unresolved={"111111": "unresolved_row"}, truncated_reason="page_cap", oldest=date(2026, 8, 31),
+    )
+    coverage = stage.coverage["pdf"]
+    assert coverage["covered_from"] == "" and not coverage["exhausted"]
+    rows = {row["account_ref"]: row for row in coverage["by_account"]}
+    assert rows["111111"]["truncated_reason"] == "unresolved_row"
+    assert not rows["111111"]["covered_from"] and not rows["111111"]["covered_to"]
+    assert rows["222222"]["truncated_reason"] == "page_cap"
+    assert rows["222222"]["covered_from"] == "2026-08-31"
+    assert rows["222222"]["covered_to"] == "2026-11-30"
+    stage.record_listing_coverage(
+        "notice", date(2026, 1, 1), date(2026, 11, 30), account_refs=["111111", "222222"],
+        unresolved={"": "unresolved_row"},
+    )
+    assert stage.coverage["notice"] == {
+        "exhausted": False, "covered_from": "", "covered_to": "", "truncated_reason": "unresolved_row",
+    }

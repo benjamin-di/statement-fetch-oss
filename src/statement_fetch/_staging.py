@@ -824,11 +824,13 @@ class Stage:
                     meta=meta,
                     validator=validator,
                     content_addressed=content_addressed,
+                    expected_sha256=sha256_file(src_path),
                 )
-                if reused is not None:
-                    if move and src_path != dest:
-                        src_path.unlink(missing_ok=True)
-                    return reused
+                if reused is None:
+                    raise self._receipt_conflict(artifact_id)
+                if move and src_path != dest:
+                    src_path.unlink(missing_ok=True)
+                return reused
             else:
                 raise FileExistsError(f"Staged artifact already exists (refusing overwrite): {safe_name!r}")
 
@@ -1366,6 +1368,40 @@ class Stage:
                 merged.append((sd, ed))
         return [[s.isoformat(), e.isoformat()] for s, e in merged]
 
+    def record_listing_coverage(
+        self,
+        artifact_id: str,
+        start: date,
+        end: date,
+        *,
+        account_refs: Iterable[str] = (),
+        unresolved: Mapping[str, str],
+        truncated_reason: str = "",
+        oldest: date | None = None,
+    ) -> None:
+        """A row with no reliable date can fall anywhere in its account's window.
+
+        An empty account key means attribution itself failed. A listing cut short
+        can still report its traversal limit for unaffected accounts.
+        """
+        self.observe_artifact_complete(artifact_id, not unresolved and not truncated_reason)
+        if "" in unresolved:
+            self.record_coverage(artifact_id, exhausted=False, truncated_reason=unresolved[""])
+            return
+        refs = set(account_refs) | set(unresolved)
+        first = oldest if truncated_reason else start
+        for ref in sorted(refs or {""}):
+            reason = unresolved.get(ref, truncated_reason)
+            bounded = ref not in unresolved and first is not None
+            self.record_coverage(
+                artifact_id,
+                account_ref=ref,
+                covered_from=first.isoformat() if bounded and first else "",
+                covered_to=end.isoformat() if bounded else "",
+                exhausted=not reason,
+                truncated_reason=reason,
+            )
+
     def record_coverage(
         self,
         artifact_id: str,
@@ -1453,22 +1489,15 @@ class Stage:
                 or key in self._errored_artifacts
                 or (has_errors and not self._errored_artifacts)
             )
-            if not key_errored and key in self._unexhausted_skips:
-                staged_for_key = any(a.artifact_id == key and a.valid for a in self._artifacts)
-                self.record_coverage(
-                    key,
-                    covered_from=(cov_from if staged_for_key else ""),
-                    covered_to=(cov_to if staged_for_key else ""),
-                    exhausted=False,
-                    truncated_reason=self._unexhausted_skips[key],
-                )
-                continue
+            # A delivered sibling proves nothing about how far the scan progressed.
+            # Only the provider can report narrower bounds or verified intervals.
+            complete = not key_errored and key not in self._unexhausted_skips
             self.record_coverage(
                 key,
-                covered_from=cov_from,
-                covered_to=cov_to,
-                exhausted=(not key_errored),
-                truncated_reason=("provider_error" if key_errored else ""),
+                covered_from=cov_from if complete else "",
+                covered_to=cov_to if complete else "",
+                exhausted=complete,
+                truncated_reason="provider_error" if key_errored else self._unexhausted_skips.get(key, ""),
             )
 
     def to_manifest_payload(

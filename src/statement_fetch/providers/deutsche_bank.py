@@ -38,6 +38,7 @@ from ..api import (
     is_allowed_post_login_url,
     page_states_empty,
     resolve_auto_widen as _resolve_auto_widen,
+    sha256_file,
     slugify_doc_part,
     subtract_months,
     validate_csv,
@@ -440,6 +441,117 @@ def _db_postbox_scope_and_product(
     if rel.endswith("00"):
         return "one", "current"
     return "one", ""
+
+
+def _stage_postbox_download(
+    stage: Stage,
+    dl: Path,
+    *,
+    artifact_id: str,
+    row_kind_slug: str,
+    doc_date_iso: str,
+    row_rel: str,
+    row_ccy: str,
+    pb_scope: Literal["account", "one"],
+    pb_meta: dict[str, str],
+    is_multi_same_day: bool,
+    skip_existing: bool,
+    used_names: set[str],
+    staged_digests: set[str],
+) -> Literal["staged", "duplicate", "conflict"]:
+    """Stage a downloaded Postfach PDF without blind filename reuse or overwriting originals."""
+    dl_sha256 = sha256_file(dl)
+    if dl_sha256 in staged_digests:
+        dl.unlink(missing_ok=True)
+        return "duplicate"
+
+    base_name = format_artifact_filename("deutsche-bank", row_kind_slug, doc_date_iso, "pdf", rel=row_rel)
+
+    def _try_reuse_verified(cand_name: str) -> Literal["reused", "different", "missing", "conflict"]:
+        raw_dest = stage.root / cand_name
+        if raw_dest.is_symlink():
+            return "conflict"
+        if not raw_dest.exists():
+            return "missing"
+        if not raw_dest.is_file():
+            return "conflict"
+        if sha256_file(raw_dest) != dl_sha256:
+            return "different"
+        if not skip_existing:
+            return "conflict"
+        reused = stage.reuse_existing(
+            cand_name,
+            artifact_id=artifact_id,
+            kind=row_kind_slug,
+            period=doc_date_iso,
+            currency=row_ccy,
+            scope=pb_scope,
+            meta=pb_meta,
+            expected_sha256=dl_sha256,
+        )
+        if reused is None:
+            return "conflict"
+        dl.unlink(missing_ok=True)
+        used_names.add(cand_name)
+        staged_digests.add(dl_sha256)
+        return "reused"
+
+    base_state = _try_reuse_verified(base_name)
+    if base_state == "reused":
+        return "staged"
+    if base_state == "conflict":
+        dl.unlink(missing_ok=True)
+        return "conflict"
+    if not is_multi_same_day and base_state == "missing" and base_name not in used_names:
+        stage.add(
+            dl,
+            artifact_id=artifact_id,
+            kind=row_kind_slug,
+            period=doc_date_iso,
+            filename=base_name,
+            currency=row_ccy,
+            scope=pb_scope,
+            reuse_on_collision=False,
+            meta=pb_meta,
+        )
+        used_names.add(base_name)
+        staged_digests.add(dl_sha256)
+        return "staged"
+
+    for prefix_len in (8, 16, 64):
+        alt_name = format_artifact_filename(
+            "deutsche-bank",
+            f"{row_kind_slug}-{dl_sha256[:prefix_len]}",
+            doc_date_iso,
+            "pdf",
+            rel=row_rel,
+        )
+        if alt_name in used_names:
+            continue
+        alt_state = _try_reuse_verified(alt_name)
+        if alt_state == "reused":
+            return "staged"
+        if alt_state == "missing":
+            stage.add(
+                dl,
+                artifact_id=artifact_id,
+                kind=row_kind_slug,
+                period=doc_date_iso,
+                filename=alt_name,
+                currency=row_ccy,
+                scope=pb_scope,
+                reuse_on_collision=False,
+                meta=pb_meta,
+            )
+            used_names.add(alt_name)
+            staged_digests.add(dl_sha256)
+            return "staged"
+        if alt_state == "conflict":
+            dl.unlink(missing_ok=True)
+            return "conflict"
+
+    dl.unlink(missing_ok=True)
+    return "conflict"
 
 
 def _format_db_filename(
@@ -1231,14 +1343,23 @@ class DeutscheBankProvider:
             classified_rows: list[dict[str, Any]] = []
             pb_account_refs: list[str] = []
             observed_pb_arts: set[str] = set()
-            for row in pb_rows:
-                r_name = str(row.get("name") or "")
-                r_cat = str(row.get("category") or "")
-                r_acct = str(row.get("account") or "")
+            unclassified: set[str] = set()
+            for row_pos, row in enumerate(pb_rows):
+                r_name = str(row.get("name") or "").strip()
+                r_cat = str(row.get("category") or "").strip()
+                r_acct = str(row.get("account") or "").strip()
                 r_rel = _extract_postbox_rel(r_acct, str(row.get("rel") or ""))
                 r_ccy = _extract_postbox_currency(r_acct)
                 r_date = _parse_postbox_date(str(row.get("date") or ""))
+                raw_index = row.get("index", row_pos)
+                try:
+                    r_index = int(raw_index)
+                    if r_index < 0:
+                        r_index = -1
+                except (TypeError, ValueError):
+                    r_index = -1
                 r_art = _classify_postbox_row(r_name, r_cat)
+                r_unclassifiable = not r_name and r_art == "postbox_notices"
                 if r_rel:
                     stage.observe_account(r_rel, kind="postbox", currency=r_ccy)
                 stage.observe_item(
@@ -1254,17 +1375,24 @@ class DeutscheBankProvider:
                     _db_rel_matches_token(r_rel, tok) or tok in r_acct.lower()
                     for tok in acct_tokens
                 ):
-                    continue
+                    if r_rel or (r_date is not None and not start_date <= r_date <= end_date):
+                        continue
+                    # A missing relationship cannot establish exclusion or safe filing.
+                    r_index = -1
                 if r_rel and r_rel not in pb_account_refs:
                     pb_account_refs.append(r_rel)
+                if r_unclassifiable:
+                    unclassified.add(r_rel)
+                    continue
                 classified_rows.append(
                     {
-                        "index": int(row.get("index", len(classified_rows))),
+                        "index": r_index,
                         "name": r_name,
                         "rel": r_rel,
                         "currency": r_ccy,
                         "date": r_date,
                         "artifact": r_art,
+                        "malformed": (r_date is None) or (r_index < 0) or (not r_name),
                     }
                 )
             if list_truncated:
@@ -1274,52 +1402,50 @@ class DeutscheBankProvider:
 
             for art in postbox_artifacts:
                 candidates = [r for r in classified_rows if r["artifact"] == art]
-                matched = [r for r in candidates if isinstance(r["date"], date) and start_date <= r["date"] <= end_date]
-                if not matched and widen_enabled and candidates:
-                    dated = [r for r in candidates if isinstance(r["date"], date)]
-                    if dated:
-                        latest_dt = max(r["date"] for r in dated)
-                        matched = [r for r in dated if r["date"] == latest_dt]
-                    else:
-                        matched = [candidates[0]]
-                if not matched and not list_read:
+                unresolved = dict.fromkeys(unclassified, "unresolved_row")
+                unresolved.update({r["rel"]: "unresolved_row" for r in candidates if r["malformed"]})
+                valid_candidates = [r for r in candidates if not r["malformed"]]
+                matched = [
+                    r
+                    for r in valid_candidates
+                    if isinstance(r["date"], date) and start_date <= r["date"] <= end_date
+                ]
+                if not matched and widen_enabled and valid_candidates:
+                    latest_dt = max(r["date"] for r in valid_candidates)
+                    matched = [r for r in valid_candidates if r["date"] == latest_dt]
+
+                if not matched and not unresolved and not list_read:
                     stage.skip(art, "postbox_list_not_loaded", exhausted=False)
                     stage.observe_artifact_complete(art, False)
                     stage.record_coverage(art, exhausted=False, truncated_reason="postbox_list_not_loaded")
                     continue
-                if not matched:
+                if not matched and not unresolved:
                     stage.skip(art, "no_matching_postbox_documents", exhausted=True)
-                    if list_truncated and oldest_visible_date is not None:
-                        stage.observe_artifact_complete(art, False)
-                        stage.record_coverage(
-                            art,
-                            covered_from=oldest_visible_date.isoformat(),
-                            covered_to=end_date.isoformat(),
-                            exhausted=False,
-                            truncated_reason="postbox_list_truncated",
-                            account_refs=pb_account_refs or None,
-                        )
-                    else:
-                        stage.observe_artifact_complete(art, True)
-                        stage.record_coverage(
-                            art,
-                            covered_from=start_date.isoformat(),
-                            covered_to=end_date.isoformat(),
-                            exhausted=True,
-                            account_refs=pb_account_refs or None,
-                        )
-                    continue
 
                 kind_slug = POSTBOX_KIND_SLUGS[art]
                 ccys_by_rel_date: dict[tuple[str, str], set[str]] = {}
                 for row in matched:
                     r_ccy = str(row.get("currency") or "").strip().upper()
                     if r_ccy:
-                        r_date_iso = (row["date"] if isinstance(row["date"], date) else end_date).isoformat()
+                        r_date_iso = row["date"].isoformat()
                         ccys_by_rel_date.setdefault((str(row["rel"] or ""), r_date_iso), set()).add(r_ccy)
+
+                count_by_base_key: dict[tuple[str, str, str], int] = {}
+                for row in matched:
+                    row_rel = str(row["rel"] or "")
+                    row_ccy = str(row.get("currency") or "").strip().upper()
+                    doc_date_iso = row["date"].isoformat()
+                    row_kind_slug = (
+                        f"{kind_slug}-{row_ccy.lower()}"
+                        if row_ccy and len(ccys_by_rel_date.get((row_rel, doc_date_iso), ())) > 1
+                        else kind_slug
+                    )
+                    base_key = (row_rel, row_kind_slug, doc_date_iso)
+                    count_by_base_key[base_key] = count_by_base_key.get(base_key, 0) + 1
 
                 any_row_failed = False
                 budget_exceeded = False
+                staged_digests_by_key: dict[tuple[str, str, str], set[str]] = {}
                 for row in matched:
                     if (time.monotonic() - postbox_start) >= postbox_budget_s:
                         budget_exceeded = True
@@ -1328,50 +1454,22 @@ class DeutscheBankProvider:
                     row_index = int(row["index"])
                     row_rel = str(row["rel"] or "")
                     row_ccy = str(row.get("currency") or "").strip().upper()
-                    doc_date_iso = (row["date"] if isinstance(row["date"], date) else end_date).isoformat()
+                    doc_date_iso = row["date"].isoformat()
                     row_kind_slug = (
                         f"{kind_slug}-{row_ccy.lower()}"
                         if row_ccy and len(ccys_by_rel_date.get((row_rel, doc_date_iso), ())) > 1
                         else kind_slug
                     )
-                    dest_name = format_artifact_filename("deutsche-bank", row_kind_slug, doc_date_iso, "pdf", rel=row_rel)
-                    if dest_name in used_names:
-                        n = 2
-                        while True:
-                            cand = format_artifact_filename(
-                                "deutsche-bank",
-                                f"{row_kind_slug}-{n}",
-                                doc_date_iso,
-                                "pdf",
-                                rel=row_rel,
-                            )
-                            if cand not in used_names:
-                                dest_name = cand
-                                break
-                            n += 1
-
-                    if stage.skip_known_existing(art, dest_name):
-                        used_names.add(dest_name)
-                        continue
-
+                    base_key = (row_rel, row_kind_slug, doc_date_iso)
                     pb_scope, pb_product = _db_postbox_scope_and_product(art, rel=row_rel, currency=row_ccy)
                     pb_meta: dict[str, str] = {"rel": row_rel, "scope": pb_scope, **_db_rel_fact(row_rel)}
                     if pb_product:
                         pb_meta["product"] = pb_product
                     if row_ccy:
                         pb_meta["currency"] = row_ccy
-                    if skip_existing and stage.reuse_existing(
-                        dest_name,
-                        artifact_id=art,
-                        kind=row_kind_slug,
-                        period=doc_date_iso,
-                        currency=row_ccy,
-                        scope=pb_scope,
-                        meta=pb_meta,
-                    ) is not None:
-                        used_names.add(dest_name)
-                        continue
 
+                    # Re-fetch ambiguous Postfach listings instead of skipping via known filenames
+                    # or blindly reusing existing local bytes before comparing fresh digests.
                     dl, skip_reason = await self._download_postbox_row(page, row_index)
                     if dl is None:
                         any_row_failed = True
@@ -1379,57 +1477,36 @@ class DeutscheBankProvider:
                         stage.skip(art, f"{reason_prefix}:{row['name']}:{doc_date_iso}", exhausted=False)
                         continue
 
-                    stage.add(
+                    outcome = _stage_postbox_download(
+                        stage,
                         dl,
                         artifact_id=art,
-                        kind=row_kind_slug,
-                        period=doc_date_iso,
-                        filename=dest_name,
-                        currency=row_ccy,
-                        scope=pb_scope,
-                        meta=pb_meta,
+                        row_kind_slug=row_kind_slug,
+                        doc_date_iso=doc_date_iso,
+                        row_rel=row_rel,
+                        row_ccy=row_ccy,
+                        pb_scope=pb_scope,
+                        pb_meta=pb_meta,
+                        is_multi_same_day=count_by_base_key.get(base_key, 1) > 1,
+                        skip_existing=skip_existing,
+                        used_names=used_names,
+                        staged_digests=staged_digests_by_key.setdefault(base_key, set()),
                     )
-                    used_names.add(dest_name)
+                    if outcome == "conflict":
+                        unresolved[row_rel] = "local_receipt_conflict"
 
+                reason = ""
                 if budget_exceeded:
-                    stage.observe_artifact_complete(art, False)
-                    stage.record_coverage(
-                        art,
-                        covered_from="",
-                        covered_to="",
-                        exhausted=False,
-                        truncated_reason="budget_s",
-                        account_refs=pb_account_refs or None,
-                    )
+                    reason = "budget_s"
                 elif any_row_failed:
-                    stage.observe_artifact_complete(art, False)
-                    stage.record_coverage(
-                        art,
-                        covered_from=start_date.isoformat(),
-                        covered_to=end_date.isoformat(),
-                        exhausted=False,
-                        truncated_reason="viewer_timeout",
-                        account_refs=pb_account_refs or None,
-                    )
-                elif list_truncated and oldest_visible_date is not None:
-                    stage.observe_artifact_complete(art, False)
-                    stage.record_coverage(
-                        art,
-                        covered_from=oldest_visible_date.isoformat(),
-                        covered_to=end_date.isoformat(),
-                        exhausted=False,
-                        truncated_reason="postbox_list_truncated",
-                        account_refs=pb_account_refs or None,
-                    )
-                else:
-                    stage.observe_artifact_complete(art, True)
-                    stage.record_coverage(
-                        art,
-                        covered_from=start_date.isoformat(),
-                        covered_to=end_date.isoformat(),
-                        exhausted=True,
-                        account_refs=pb_account_refs or None,
-                    )
+                    reason = "viewer_timeout"
+                elif list_truncated:
+                    reason = "postbox_list_truncated"
+                stage.record_listing_coverage(
+                    art, start_date, end_date, account_refs=pb_account_refs,
+                    unresolved=unresolved, truncated_reason=reason,
+                    oldest=oldest_visible_date if reason == "postbox_list_truncated" else None,
+                )
 
     async def logoff(self, page: Page) -> None:
         await self._dismiss_modal(page)

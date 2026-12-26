@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.35.0] - 2026-12-27
+
+### Changed
+- Collect distinct same-day documents even when portal labels match. Compare fresh bytes before reusing a local download.
+- Keep undated or unreadable listing rows visible as incomplete, with separate coverage for accounts that were read successfully.
+- Let provider plugins describe listing limits and unresolved account rows with Stage.record_listing_coverage.
+
+### Upgrade
+- Action required: none.
+- Rollback: Compatible with 2.34.1. The manifest remains version 1 and existing downloads stay in place. Earlier collectors can skip replacements by filename.
+
 ## [2.34.1] - 2026-12-26
 
 ### Fixed

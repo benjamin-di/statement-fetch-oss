@@ -1055,3 +1055,538 @@ def test_db_repeat_with_identity_or_currency_resolved_from_csv(tmp_path: Path, r
         result = fetch()
         assert not result.ok and not result.artifacts
         assert b"Payment" in first.artifacts[0].path.read_bytes()
+
+
+def _make_minimal_pdf(label: str) -> bytes:
+    """Build a minimal structurally valid single-page PDF 1.4 with distinct text content."""
+    safe = label.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream = f"BT /F1 12 Tf 72 720 Td ({safe}) Tj ET\n".encode("ascii")
+    objects = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        (
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+        ),
+        (
+            f"4 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii")
+            + stream
+            + b"endstream\nendobj\n"
+        ),
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    ]
+    buf = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = [0]
+    for obj in objects:
+        offsets.append(len(buf))
+        buf.extend(obj)
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(buf)
+
+
+class _PerRowPdfDBPage(_FakeDBPage):
+    """Fake Deutsche Bank page serving distinct real synthetic PDFs per Postfach row index."""
+
+    def __init__(
+        self,
+        tmp_dir: Path,
+        *,
+        postbox_rows: list[dict[str, Any]],
+        pdf_by_index: dict[int, bytes],
+    ) -> None:
+        super().__init__(tmp_dir, postbox_rows=postbox_rows)
+        self._pdf_by_index = pdf_by_index
+
+    async def download(self, trigger, *, suffixes=(), timeout_s=30.0) -> Path:
+        self._dl_seq += 1
+        sel = getattr(trigger, "selector", "")
+        if "cirrus-pdf-viewer" in sel:
+            idx = self.last_postbox_row
+            self.downloaded_postbox_rows.append(idx)
+            p = self._tmp_dir / f"postbox_doc_{idx}_{self._dl_seq}.pdf"
+            p.write_bytes(self._pdf_by_index[idx])
+            return p
+        return await super().download(trigger, suffixes=suffixes, timeout_s=timeout_s)
+
+
+def test_deutsche_bank_postbox_same_day_replacement_and_reordering_not_skipped(tmp_path: Path):
+    """Same-day replacements and reordered Postfach rows must re-fetch, preserve originals, and compare digests."""
+    import hashlib
+
+    pdf_a = _make_minimal_pdf("Synthetic Kontoauszug A 2026-11-30")
+    pdf_b = _make_minimal_pdf("Synthetic Kontoauszug B 2026-11-30")
+    sha_a = hashlib.sha256(pdf_a).hexdigest()
+    sha_b = hashlib.sha256(pdf_b).hexdigest()
+    assert sha_a != sha_b
+
+    row_template = {
+        "index": 0,
+        "name": "Kontoauszug",
+        "date": "30.11.2026",
+        "account": "100 1234567 00 EUR",
+        "category": "Konto",
+        "rel": "123456700",
+    }
+    older_sentinel = {
+        "index": 9,
+        "name": "Anlage zum Kontoauszug",
+        "date": "15.10.2026",
+        "account": "100 1234567 00 EUR",
+        "category": "Konto",
+        "rel": "123456700",
+    }
+
+    # 1. Run 1 downloads A.
+    dl_dir = tmp_path / "dl"
+    dl_dir.mkdir()
+    out_local = tmp_path / "out_local"
+    pg1 = _PerRowPdfDBPage(dl_dir, postbox_rows=[dict(row_template), dict(older_sentinel)], pdf_by_index={0: pdf_a})
+    res1 = asyncio.run(
+        api.run_async_fetch(
+            DeutscheBankProvider(),
+            _FakeHost(pg1),
+            FetchRequest(
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 30),
+                explicit_range=True,
+                artifacts=("postbox_kontoauszug",),
+            ),
+            stage_dir=out_local,
+        )
+    )
+    assert res1.ok is True
+    assert len(res1.artifacts) == 1
+    orig_name = res1.artifacts[0].name
+    assert orig_name == "deutsche-bank--rel-123456700--postbox-kontoauszug_2026-11-30.pdf"
+    assert res1.artifacts[0].sha256 == sha_a
+
+    # 2. A then B same day with known filename (existing_keys) in a fresh stage dir must NOT skip B.
+    pg_known = _PerRowPdfDBPage(
+        dl_dir, postbox_rows=[dict(row_template), dict(older_sentinel)], pdf_by_index={0: pdf_b}
+    )
+    res_known = asyncio.run(
+        api.run_async_fetch(
+            DeutscheBankProvider(),
+            _FakeHost(pg_known),
+            FetchRequest(
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 30),
+                explicit_range=True,
+                artifacts=("postbox_kontoauszug",),
+                existing_keys=(orig_name,),
+            ),
+            stage_dir=tmp_path / "out_known",
+        )
+    )
+    assert res_known.ok is True
+    assert pg_known.downloaded_postbox_rows == [0]
+    assert len(res_known.artifacts) == 1
+    assert res_known.artifacts[0].sha256 == sha_b
+    assert res_known.artifacts[0].path.read_bytes() == pdf_b
+
+    # 3. A then B same day in the SAME stage dir with skip_existing=True must NOT blindly reuse A.
+    #    Original A must remain untouched on disk; B is staged deterministically under digest suffix.
+    pg_replace = _PerRowPdfDBPage(
+        dl_dir, postbox_rows=[dict(row_template), dict(older_sentinel)], pdf_by_index={0: pdf_b}
+    )
+    res_replace = asyncio.run(
+        api.run_async_fetch(
+            DeutscheBankProvider(),
+            _FakeHost(pg_replace),
+            FetchRequest(
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 30),
+                explicit_range=True,
+                artifacts=("postbox_kontoauszug",),
+                skip_existing=True,
+            ),
+            stage_dir=out_local,
+        )
+    )
+    assert res_replace.ok is True
+    assert pg_replace.downloaded_postbox_rows == [0]
+    assert (out_local / orig_name).read_bytes() == pdf_a
+    assert len(res_replace.artifacts) == 1
+    assert res_replace.artifacts[0].sha256 == sha_b
+    assert res_replace.artifacts[0].name == f"deutsche-bank--rel-123456700--postbox-kontoauszug-{sha_b[:8]}_2026-11-30.pdf"
+    assert res_replace.artifacts[0].path.read_bytes() == pdf_b
+    assert res_replace.artifacts[0].kind == "postbox-kontoauszug"
+    assert res_replace.artifacts[0].meta["rel"] == "123456700"
+
+    # 4. Reordered same-day entries [A, B] then [B, A] produce identical deterministic names and digests.
+    out_reorder = tmp_path / "out_reorder"
+    rows_ab = [{**row_template, "index": 0}, {**row_template, "index": 1}, dict(older_sentinel)]
+    pg_ab = _PerRowPdfDBPage(dl_dir, postbox_rows=rows_ab, pdf_by_index={0: pdf_a, 1: pdf_b})
+    res_ab = asyncio.run(
+        api.run_async_fetch(
+            DeutscheBankProvider(),
+            _FakeHost(pg_ab),
+            FetchRequest(
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 30),
+                explicit_range=True,
+                artifacts=("postbox_kontoauszug",),
+                skip_existing=True,
+            ),
+            stage_dir=out_reorder,
+        )
+    )
+    assert res_ab.ok is True
+    ab_map = {a.name: a.sha256 for a in res_ab.artifacts}
+    assert ab_map == {
+        f"deutsche-bank--rel-123456700--postbox-kontoauszug-{sha_a[:8]}_2026-11-30.pdf": sha_a,
+        f"deutsche-bank--rel-123456700--postbox-kontoauszug-{sha_b[:8]}_2026-11-30.pdf": sha_b,
+    }
+
+    pg_ba = _PerRowPdfDBPage(dl_dir, postbox_rows=rows_ab, pdf_by_index={0: pdf_b, 1: pdf_a})
+    res_ba = asyncio.run(
+        api.run_async_fetch(
+            DeutscheBankProvider(),
+            _FakeHost(pg_ba),
+            FetchRequest(
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 30),
+                explicit_range=True,
+                artifacts=("postbox_kontoauszug",),
+                skip_existing=True,
+            ),
+            stage_dir=out_reorder,
+        )
+    )
+    assert res_ba.ok is True
+    assert {a.name: a.sha256 for a in res_ba.artifacts} == ab_map
+
+    # 5. Symlink collision at local target flags explicit local_receipt_conflict for affected account only.
+    out_conflict = tmp_path / "out_conflict"
+    out_conflict.mkdir()
+    decoy = tmp_path / "decoy.pdf"
+    decoy.write_bytes(pdf_a)
+    (out_conflict / orig_name).symlink_to(decoy)
+    rows_conflict = [
+        dict(row_template),
+        {
+            "index": 1,
+            "name": "Kontoauszug",
+            "date": "30.11.2026",
+            "account": "100 2223334 00 EUR",
+            "category": "Konto",
+            "rel": "222333400",
+        },
+        dict(older_sentinel),
+    ]
+    pg_conflict = _PerRowPdfDBPage(dl_dir, postbox_rows=rows_conflict, pdf_by_index={0: pdf_b, 1: pdf_b})
+    res_conflict = asyncio.run(
+        api.run_async_fetch(
+            DeutscheBankProvider(),
+            _FakeHost(pg_conflict),
+            FetchRequest(
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 30),
+                explicit_range=True,
+                artifacts=("postbox_kontoauszug",),
+                skip_existing=True,
+            ),
+            stage_dir=out_conflict,
+        )
+    )
+    assert res_conflict.ok is False
+    assert res_conflict.status == "partial"
+    assert (out_conflict / orig_name).is_symlink()
+    assert [a.meta["rel"] for a in res_conflict.artifacts] == ["222333400"]
+    by_acct = {row["account_ref"]: row for row in res_conflict.coverage["postbox_kontoauszug"]["by_account"]}
+    assert by_acct["123456700"]["exhausted"] is False
+    assert by_acct["123456700"]["truncated_reason"] == "local_receipt_conflict"
+    assert by_acct["123456700"]["covered_from"] == ""
+    assert by_acct["123456700"]["covered_to"] == ""
+    assert by_acct["222333400"]["exhausted"] is True
+
+
+@pytest.mark.parametrize(
+    ("explicit_range", "bad_date"),
+    [
+        (True, ""),
+        (True, "31.02.2026"),
+        (False, ""),
+        (False, "unreadable"),
+    ],
+)
+def test_deutsche_bank_postbox_unreadable_date_explicit_and_auto_widen_never_fabricates(
+    tmp_path: Path, explicit_range: bool, bad_date: str
+):
+    """Undated or malformed relevant Postfach rows never fabricate end_date and never produce clean coverage."""
+    import json
+
+    dl_dir = tmp_path / "dl"
+    dl_dir.mkdir()
+    out_dir = tmp_path / "out"
+    pdf_a = _make_minimal_pdf("Synthetic Undated Kontoauszug")
+    pg = _PerRowPdfDBPage(
+        dl_dir,
+        postbox_rows=[
+            {
+                "index": 0,
+                "name": "Kontoauszug",
+                "date": bad_date,
+                "account": "100 1234567 00 EUR",
+                "category": "Konto",
+                "rel": "123456700",
+            }
+        ],
+        pdf_by_index={0: pdf_a},
+    )
+    res = asyncio.run(
+        api.run_async_fetch(
+            DeutscheBankProvider(),
+            _FakeHost(pg),
+            FetchRequest(
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 30),
+                explicit_range=explicit_range,
+                artifacts=("postbox_kontoauszug",),
+            ),
+            stage_dir=out_dir,
+        )
+    )
+    assert pg.downloaded_postbox_rows == []
+    assert res.artifacts == ()
+    assert res.ok is False
+    assert res.status == "partial"
+    cov = res.coverage["postbox_kontoauszug"]
+    assert cov["exhausted"] is False
+    assert cov["truncated_reason"] == "unresolved_row"
+    assert cov["covered_from"] == ""
+    assert cov["covered_to"] == ""
+    assert cov["account_refs"] == ["123456700"]
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["observed"]["complete"] is False
+    assert manifest["observed"]["artifacts"]["postbox_kontoauszug"]["complete"] is False
+
+
+def test_deutsche_bank_postbox_unreadable_date_mixed_keeps_valid_siblings_and_scopes_coverage(tmp_path: Path):
+    """Mixed dated/undated rows retain valid siblings and scope unresolved_row to the affected account/artifact."""
+    import json
+
+    dl_dir = tmp_path / "dl"
+    dl_dir.mkdir()
+    pdf_ok_1 = _make_minimal_pdf("Valid Kontoauszug Account 123456700")
+    pdf_ok_2 = _make_minimal_pdf("Valid Kontoauszug Account 999888700")
+    pdf_tax = _make_minimal_pdf("Valid Tax Document Account 123456700")
+
+    # 1. Mixed accounts & mixed rows on one account, plus unrelated undated notice as control.
+    out_mixed = tmp_path / "out_mixed"
+    pg_mixed = _PerRowPdfDBPage(
+        dl_dir,
+        postbox_rows=[
+            {
+                "index": 0,
+                "name": "Kontoauszug",
+                "date": "30.11.2026",
+                "account": "100 1234567 00 EUR",
+                "category": "Konto",
+                "rel": "123456700",
+            },
+            {
+                "index": 1,
+                "name": "Kontoauszug",
+                "date": "",
+                "account": "100 9998887 00 EUR",
+                "category": "Konto",
+                "rel": "999888700",
+            },
+            {
+                "index": 2,
+                "name": "Kontoauszug",
+                "date": "15.11.2026",
+                "account": "100 9998887 00 EUR",
+                "category": "Konto",
+                "rel": "999888700",
+            },
+            {
+                "index": 3,
+                "name": "Erträgnisaufstellung 2026",
+                "date": "20.11.2026",
+                "account": "100 1234567 00 EUR",
+                "category": "Steuerdokument",
+                "rel": "123456700",
+            },
+            {
+                "index": 4,
+                "name": "Anlage zum Kontoauszug",
+                "date": "???",
+                "account": "100 1234567 00 EUR",
+                "category": "Konto",
+                "rel": "123456700",
+            },
+            {
+                "index": 5,
+                "name": "Anlage zum Kontoauszug",
+                "date": "15.10.2026",
+                "account": "100 1234567 00 EUR",
+                "category": "Konto",
+                "rel": "123456700",
+            },
+        ],
+        pdf_by_index={0: pdf_ok_1, 2: pdf_ok_2, 3: pdf_tax},
+    )
+    res_mixed = asyncio.run(
+        api.run_async_fetch(
+            DeutscheBankProvider(),
+            _FakeHost(pg_mixed),
+            FetchRequest(
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 30),
+                explicit_range=True,
+                artifacts=("postbox_kontoauszug", "postbox_tax_documents"),
+            ),
+            stage_dir=out_mixed,
+        )
+    )
+    assert res_mixed.ok is False
+    assert res_mixed.status == "partial"
+    assert pg_mixed.downloaded_postbox_rows == [0, 2, 3]
+    by_name = {a.name: a for a in res_mixed.artifacts}
+    assert sorted(by_name) == [
+        "deutsche-bank--rel-123456700--postbox-kontoauszug_2026-11-30.pdf",
+        "deutsche-bank--rel-123456700--postbox-tax_2026-11-20.pdf",
+        "deutsche-bank--rel-999888700--postbox-kontoauszug_2026-11-15.pdf",
+    ]
+    assert by_name["deutsche-bank--rel-123456700--postbox-kontoauszug_2026-11-30.pdf"].path.read_bytes() == pdf_ok_1
+    assert by_name["deutsche-bank--rel-999888700--postbox-kontoauszug_2026-11-15.pdf"].path.read_bytes() == pdf_ok_2
+    assert by_name["deutsche-bank--rel-123456700--postbox-tax_2026-11-20.pdf"].path.read_bytes() == pdf_tax
+
+    kz_cov = res_mixed.coverage["postbox_kontoauszug"]
+    assert kz_cov["exhausted"] is False
+    assert kz_cov["truncated_reason"] == "account_scoped"
+    by_acct = {row["account_ref"]: row for row in kz_cov["by_account"]}
+    assert by_acct["123456700"] == {
+        "account_ref": "123456700",
+        "covered_from": "2026-11-01",
+        "covered_to": "2026-11-30",
+        "exhausted": True,
+    }
+    assert by_acct["999888700"] == {
+        "account_ref": "999888700",
+        "covered_from": "",
+        "covered_to": "",
+        "exhausted": False,
+        "truncated_reason": "unresolved_row",
+    }
+    # Sibling artifact without unresolved rows stays clean.
+    tax_cov = res_mixed.coverage["postbox_tax_documents"]
+    assert tax_cov["exhausted"] is True
+    assert tax_cov["covered_from"] == "2026-11-01"
+    assert tax_cov["covered_to"] == "2026-11-30"
+    manifest = json.loads((out_mixed / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["observed"]["complete"] is False
+    assert manifest["observed"]["artifacts"]["postbox_kontoauszug"]["complete"] is False
+
+    # 2. Control: undated unrequested notice does NOT poison requested postbox_kontoauszug.
+    out_ctrl = tmp_path / "out_ctrl"
+    pg_ctrl = _PerRowPdfDBPage(
+        dl_dir,
+        postbox_rows=[
+            {
+                "index": 0,
+                "name": "Kontoauszug",
+                "date": "30.11.2026",
+                "account": "100 1234567 00 EUR",
+                "category": "Konto",
+                "rel": "123456700",
+            },
+            {
+                "index": 1,
+                "name": "Anlage zum Kontoauszug",
+                "date": "not-a-date",
+                "account": "100 1234567 00 EUR",
+                "category": "Konto",
+                "rel": "123456700",
+            },
+            {
+                "index": 2,
+                "name": "Anlage zum Kontoauszug",
+                "date": "15.10.2026",
+                "account": "100 1234567 00 EUR",
+                "category": "Konto",
+                "rel": "123456700",
+            },
+        ],
+        pdf_by_index={0: pdf_ok_1},
+    )
+    res_ctrl = asyncio.run(
+        api.run_async_fetch(
+            DeutscheBankProvider(),
+            _FakeHost(pg_ctrl),
+            FetchRequest(
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 30),
+                explicit_range=True,
+                artifacts=("postbox_kontoauszug",),
+            ),
+            stage_dir=out_ctrl,
+        )
+    )
+    assert res_ctrl.ok is True
+    assert res_ctrl.status == "ok"
+    assert res_ctrl.coverage["postbox_kontoauszug"]["exhausted"] is True
+
+    # 3. Unknown-account undated row falls back to unscoped unresolved_row while retaining valid sibling.
+    out_unknown = tmp_path / "out_unknown"
+    pg_unknown = _PerRowPdfDBPage(
+        dl_dir,
+        postbox_rows=[
+            {
+                "index": 0,
+                "name": "Kontoauszug",
+                "date": "30.11.2026",
+                "account": "100 1234567 00 EUR",
+                "category": "Konto",
+                "rel": "123456700",
+            },
+            {
+                "index": 1,
+                "name": "Kontoauszug",
+                "date": "",
+                "account": "",
+                "category": "Konto",
+                "rel": "",
+            },
+            {
+                "index": 2,
+                "name": "Anlage zum Kontoauszug",
+                "date": "15.10.2026",
+                "account": "100 1234567 00 EUR",
+                "category": "Konto",
+                "rel": "123456700",
+            },
+        ],
+        pdf_by_index={0: pdf_ok_1},
+    )
+    res_unknown = asyncio.run(
+        api.run_async_fetch(
+            DeutscheBankProvider(),
+            _FakeHost(pg_unknown),
+            FetchRequest(
+                period_start=date(2026, 11, 1),
+                period_end=date(2026, 11, 30),
+                explicit_range=True,
+                artifacts=("postbox_kontoauszug",),
+            ),
+            stage_dir=out_unknown,
+        )
+    )
+    assert res_unknown.ok is False
+    assert res_unknown.status == "partial"
+    assert [a.name for a in res_unknown.artifacts] == [
+        "deutsche-bank--rel-123456700--postbox-kontoauszug_2026-11-30.pdf"
+    ]
+    cov_u = res_unknown.coverage["postbox_kontoauszug"]
+    assert cov_u["exhausted"] is False
+    assert cov_u["truncated_reason"] == "unresolved_row"
+    assert cov_u["covered_from"] == ""
+    assert cov_u["covered_to"] == ""

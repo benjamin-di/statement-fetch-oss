@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "statement-fetch"
-version = "2.34.1"
+version = "2.35.0"
 description = "Download statements, transaction CSVs and tax documents from PayPal, Interactive Brokers, Deutsche Bank and Revolut with a Python CLI."
 keywords = ["bank statements", "transaction history", "personal finance", "PayPal", "IBKR", "Deutsche Bank", "Revolut"]
 readme = "README.md"
