@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from pdf_fixtures import make_pdf
 from statement_fetch import api
 from statement_fetch.providers import paypal
 
@@ -20,7 +21,7 @@ _CSV = (
     "\"03/10/2099\",\"10:00:00\",\"CET\",\"Example Shop\",\"Payment\",\"Completed\",\"EUR\",\"-12.34\",\"0.00\","
     "\"-12.34\",\"0AB12345CD678901E\",\"87.66\",\"Debit\"\r\n"
 ).encode()
-_PDF = b"%PDF-1.4\n" + b"0" * 70_000 + b"\n%%EOF\n"  # several read chunks
+_PDF = make_pdf("paypal synthetic statement", min_bytes=70_000)  # several read chunks
 
 
 _UTC = ZoneInfo("UTC")

@@ -108,6 +108,20 @@ With `--local-only`, nothing is uploaded. Look for `"verified": 2` and `"errors"
 This confirms that the files match the manifest. It cannot establish who issued
 the documents or whether a portal returned every expected statement.
 
+## Check a PDF
+
+Run `statement-fetch inspect file.pdf --json` locally. The standard installation
+includes pypdf. The `pdf` extra remains available for existing installation scripts.
+A readable PDF needs at least one page. Scanned documents can pass without a text
+layer. A password-locked PDF is preserved with `restricted: true` because its
+pages and account details could not be checked. An invalid download leaves its
+destination free for retry. Keep conflicting originals and retry in a fresh folder.
+
+Parsing runs in a separate process with a 64 MiB file limit, 2,000 pages and
+10 seconds per inspection. Linux also limits the process to 256 MiB of address
+space. A successful structural check cannot prove the document belongs to an
+account. Providers check source details where reliable evidence is available.
+
 ## Before you sign in
 
 - Enter credentials only on the provider's own page or app. Install only plugins

@@ -224,6 +224,7 @@ def run_inspect(paths: list[Path], *, json_output: bool = False) -> int:
             "name": path.name,
             "kind": res.kind,
             "valid": res.valid,
+            "restricted": res.restricted,
             "rows": res.rows,
             "error": res.error,
             "bytes": path.stat().st_size,

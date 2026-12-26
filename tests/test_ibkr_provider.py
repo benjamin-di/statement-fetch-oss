@@ -8,6 +8,8 @@ from typing import Any
 
 import pytest
 
+from pdf_fixtures import make_multipage_pdf as _make_text_pdf
+from pdf_fixtures import make_pdf
 from statement_fetch import api
 from statement_fetch.providers.ibkr import (
     DEFAULT_IBKR_ARTIFACTS,
@@ -21,7 +23,7 @@ from statement_fetch.providers.ibkr import (
     resolve_ibkr_artifacts,
 )
 
-_MINIMAL_PDF = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n"
+_MINIMAL_PDF = make_pdf("ibkr synthetic statement")
 
 
 def _write_sample_zip(path: Path, *, year: str = "2025") -> Path:
@@ -314,48 +316,7 @@ def test_ibkr_missing_tax_year_list_needs_a_stated_reason(tmp_path: Path, monkey
     assert stage.finalize(req.artifacts, req.period_start, req.period_end) == status
 
 
-def _make_text_pdf(pages_text: list[str]) -> bytes:
-    """Build a minimal valid PDF with real pypdf-extractable text (multi-line supported)."""
-    objs: list[bytes] = []
-    page_ids: list[int] = []
-    next_id = 4
-    page_objs: list[tuple[int, int, bytes]] = []
-    for txt in pages_text:
-        p_id = next_id
-        c_id = next_id + 1
-        next_id += 2
-        page_ids.append(p_id)
-        lines = txt.splitlines() or [""]
-        commands = ["BT", "/F1 12 Tf", "72 720 Td", "14 TL"]
-        for idx, line in enumerate(lines):
-            safe = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-            commands.append(f"({safe}) Tj" if idx == 0 else f"T* ({safe}) Tj")
-        commands.append("ET")
-        stream = "\n".join(commands).encode("latin-1")
-        page_objs.append((p_id, c_id, stream))
-    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
-    objs.append(b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n")
-    objs.append(f"2 0 obj << /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >> endobj\n".encode("ascii"))
-    objs.append(b"3 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n")
-    for p_id, c_id, stream in page_objs:
-        objs.append(
-            f"{p_id} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-            f"/Resources << /Font << /F1 3 0 R >> >> /Contents {c_id} 0 R >> endobj\n".encode("ascii")
-        )
-        objs.append(
-            f"{c_id} 0 obj << /Length {len(stream)} >> stream\n".encode("ascii") + stream + b"\nendstream endobj\n"
-        )
-    out = bytearray(b"%PDF-1.4\n")
-    offsets: list[int] = [0]
-    for obj in objs:
-        offsets.append(len(out))
-        out.extend(obj)
-    xref_pos = len(out)
-    out.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
-    for off in offsets[1:]:
-        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
-    out.extend(f"trailer << /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
-    return bytes(out)
+
 
 
 def _write_custom_zip(path: Path, members: dict[str, bytes | str]) -> Path:

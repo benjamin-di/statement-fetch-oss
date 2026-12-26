@@ -362,6 +362,7 @@ class ValidationResult:
     statement_to: str = ""
     currency: str = ""
     error: str = ""
+    restricted: bool = False
 
 
 ValidatorFn = Callable[[Path], ValidationResult]

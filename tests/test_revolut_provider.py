@@ -9,6 +9,8 @@ from typing import Any
 
 import pytest
 
+from pdf_fixtures import make_multipage_pdf as _make_text_pdf
+from pdf_fixtures import make_pdf
 from statement_fetch import _agent_device, api, cli
 from statement_fetch.providers import revolut
 
@@ -22,7 +24,7 @@ _VALID_SAVINGS_CSV = (
     "02 Nov 2026,Interest paid,,1.25,501.25\n"
 )
 
-_VALID_PDF = b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n"
+_VALID_PDF = make_pdf("revolut synthetic statement")
 
 
 class _FakeAndroidSession:
@@ -1865,44 +1867,7 @@ def test_revolut_midrun_interruption_preserves_verified_intervals(tmp_path: Path
     }
 
 
-def _make_text_pdf(pages_text: list[str]) -> bytes:
-    """Build a minimal valid multi-page PDF with real pypdf-extractable text."""
-    objs: list[bytes] = []
-    # 1: Catalog, 2: Pages, 3: Font
-    page_ids: list[int] = []
-    next_id = 4
-    page_objs: list[tuple[int, int, bytes]] = []
-    for txt in pages_text:
-        p_id = next_id
-        c_id = next_id + 1
-        next_id += 2
-        page_ids.append(p_id)
-        safe = txt.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-        stream = f"BT /F1 12 Tf 72 720 Td ({safe}) Tj ET".encode("latin-1")
-        page_objs.append((p_id, c_id, stream))
-    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
-    objs.append(b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n")
-    objs.append(f"2 0 obj << /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >> endobj\n".encode("ascii"))
-    objs.append(b"3 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n")
-    for p_id, c_id, stream in page_objs:
-        objs.append(
-            f"{p_id} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-            f"/Resources << /Font << /F1 3 0 R >> >> /Contents {c_id} 0 R >> endobj\n".encode("ascii")
-        )
-        objs.append(
-            f"{c_id} 0 obj << /Length {len(stream)} >> stream\n".encode("ascii") + stream + b"\nendstream endobj\n"
-        )
-    out = bytearray(b"%PDF-1.4\n")
-    offsets: list[int] = [0]
-    for obj in objs:
-        offsets.append(len(out))
-        out.extend(obj)
-    xref_pos = len(out)
-    out.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
-    for off in offsets[1:]:
-        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
-    out.extend(f"trailer << /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
-    return bytes(out)
+
 
 
 def test_revolut_period_validator_catches_mismatched_pdfs_and_csvs(tmp_path: Path) -> None:

@@ -24,7 +24,7 @@ from statement_fetch.sinks.directory import DirectorySink
 
 SAMPLE_CSV = b"Date,Description,Amount,Currency,Balance\n2026-11-30,PAYROLL,1000.00,USD,2500.00\n"
 HEADER_ONLY_CSV = b"Date,Description,Amount,Currency,Balance\n"
-SAMPLE_PDF = b"%PDF-1.4\n% synthetic statement fixture\n%%EOF\n"
+SAMPLE_PDF = demo.DEMO_PDF
 
 
 class _FakeLocator:
@@ -829,8 +829,12 @@ def test_pre_public_v1_audit_regressions(tmp_path: Path, monkeypatch, capsys):
     # 2. Mixed valid+invalid manifest pre-validates and publishes ZERO files to dest_dir (no unreceipted partial output)
     st_mix = api.Stage("example-bank", stage_dir=tmp_path / "mix-stage", spec=ExampleBankProvider().spec)
     st_mix.add_bytes(SAMPLE_CSV, artifact_id="csv", kind="txns", period="2026-11", filename="ok.csv")
-    st_mix.add_bytes(b"not-a-pdf", artifact_id="pdf", kind="stmt", period="2026-11", filename="bad.pdf")
+    # Model a legacy manifest containing a rejected item. New stages omit it.
+    st_mix.add_bytes(SAMPLE_PDF, artifact_id="pdf", kind="stmt", period="2026-11", filename="bad.pdf")
     mp_mix = st_mix.write_manifest()
+    legacy = json.loads(mp_mix.read_text())
+    legacy["artifacts"][1]["valid"] = False
+    mp_mix.write_text(json.dumps(legacy))
     dest_mix = tmp_path / "dest-mix"
     sres_mix = DirectorySink().deliver(mp_mix, config={"dir": str(dest_mix)})
     assert sres_mix.ok is False and not dest_mix.exists()
@@ -844,7 +848,7 @@ def test_pre_public_v1_audit_regressions(tmp_path: Path, monkeypatch, capsys):
     sres_col = DirectorySink().deliver(mp_ok, config={"dir": str(dest_dir_col)})
     assert sres_col.ok is False and sres_col.failed[0]["name"] == "a.csv"
 
-    # 4. Stage.reuse_existing rejects in-stage symlinks and unlinks invalid prior files so re-download succeeds
+    # 4. Stage.reuse_existing rejects in-stage symlinks and preserves invalid prior files
     st_re = api.Stage("example-bank", stage_dir=tmp_path / "re-stage", spec=ExampleBankProvider().spec)
     real_csv = st_re.root / "real.csv"
     real_csv.write_bytes(SAMPLE_CSV)
@@ -853,9 +857,9 @@ def test_pre_public_v1_audit_regressions(tmp_path: Path, monkeypatch, capsys):
     bad_prior = st_re.root / "retry.csv"
     bad_prior.write_bytes(b"<html>stale error</html>")
     assert st_re.reuse_existing("retry.csv", artifact_id="csv", kind="txns", period="2026-11") is None
-    assert not bad_prior.exists()
-    st_re.add_bytes(SAMPLE_CSV, artifact_id="csv", kind="txns", period="2026-11", filename="retry.csv")
-    assert (st_re.root / "retry.csv").is_file()
+    with pytest.raises(FileExistsError):
+        st_re.add_bytes(SAMPLE_CSV, artifact_id="csv", kind="txns", period="2026-11", filename="retry.csv")
+    assert bad_prior.read_bytes() == b"<html>stale error</html>"
 
     # 5. Stage.add preserves file extension on temp path passed to custom validator
     seen_suffixes: list[str] = []
@@ -2028,7 +2032,7 @@ def test_confirmation_handback_off_by_default_records_not_requested(tmp_path: Pa
             outcome = await stage.wait_for_confirmation("doc_a", "sms-confirmation-required", _cleared)
             assert outcome == "not_requested"
             stage.skip("doc_a", "sms-confirmation-required", exhausted=False)
-            stage.add_bytes(b"%PDF-1.4 b", artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
+            stage.add_bytes(SAMPLE_PDF, artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
 
         async def logoff(self, session: Any) -> None:
             session.logged_off = True
@@ -2082,8 +2086,8 @@ def test_confirmation_handback_cleared_stages_doc_records_manifest_and_keeps_han
 
             outcome = await stage.wait_for_confirmation("doc_a", "sms-code-required", _cleared)
             assert outcome == "cleared"
-            stage.add_bytes(b"%PDF-1.4 cleared", artifact_id="doc_a", kind="doc_a", period="2026-10", filename="doc-a.pdf")
-            stage.add_bytes(b"%PDF-1.4 other", artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
+            stage.add_bytes(SAMPLE_PDF, artifact_id="doc_a", kind="doc_a", period="2026-10", filename="doc-a.pdf")
+            stage.add_bytes(SAMPLE_PDF, artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
 
         async def logoff(self, session: Any) -> None:
             session.logged_off = True
@@ -2137,8 +2141,8 @@ def test_confirmation_handback_absent_from_manifest_when_unused(tmp_path: Path):
             return True
 
         async def fetch(self, session: Any, req: api.FetchRequest, stage: api.Stage) -> None:
-            stage.add_bytes(b"%PDF-1.4 a", artifact_id="doc_a", kind="doc_a", period="2026-10", filename="doc-a.pdf")
-            stage.add_bytes(b"%PDF-1.4 b", artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
+            stage.add_bytes(SAMPLE_PDF, artifact_id="doc_a", kind="doc_a", period="2026-10", filename="doc-a.pdf")
+            stage.add_bytes(SAMPLE_PDF, artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
 
         async def logoff(self, session: Any) -> None:
             session.logged_off = True
@@ -2174,7 +2178,7 @@ def test_confirmation_handback_timeout_preserves_other_artifacts_and_runs_logoff
                 exhausted=False,
                 truncated_reason="sms-confirmation-required",
             )
-            stage.add_bytes(b"%PDF-1.4 b", artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
+            stage.add_bytes(SAMPLE_PDF, artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
 
         async def logoff(self, session: Any) -> None:
             session.logged_off = True
@@ -2220,7 +2224,7 @@ def test_confirmation_handback_unsupported_session_returns_unsupported(tmp_path:
             outcome = await stage.wait_for_confirmation("doc_a", "sms-confirmation-required", _cleared)
             assert outcome == "unsupported"
             stage.skip("doc_a", "sms-confirmation-required", exhausted=False)
-            stage.add_bytes(b"%PDF-1.4 b", artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
+            stage.add_bytes(SAMPLE_PDF, artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
 
         async def logoff(self, session: Any) -> None:
             session.logged_off = True
@@ -2270,7 +2274,7 @@ def test_confirmation_handback_shared_budget_across_two_prompts(tmp_path: Path):
             second = await stage.wait_for_confirmation("doc_a", "sms-code", _never, key="acct-2")
             assert second == "timed_out"
             stage.skip("doc_a", "sms-code", exhausted=False)
-            stage.add_bytes(b"%PDF-1.4 b", artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
+            stage.add_bytes(SAMPLE_PDF, artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
 
         async def logoff(self, session: Any) -> None:
             session.logged_off = True
@@ -2313,7 +2317,7 @@ def test_confirmation_handback_reappearing_prompt_not_waited_in_loop(tmp_path: P
             second = await stage.wait_for_confirmation("doc_a", "sms-code", _cleared, key="step-1")
             assert second == "timed_out"
             stage.skip("doc_a", "sms-code", exhausted=False)
-            stage.add_bytes(b"%PDF-1.4 b", artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
+            stage.add_bytes(SAMPLE_PDF, artifact_id="doc_b", kind="doc_b", period="2026-10", filename="doc-b.pdf")
 
         async def logoff(self, session: Any) -> None:
             session.logged_off = True
@@ -2395,7 +2399,7 @@ def test_facts_contract_example_provider_and_missing_facts(tmp_path: Path):
     stage.attach_diagnostics(rec)
 
     a_mapped = stage.add_bytes(
-        b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n",
+        SAMPLE_PDF,
         artifact_id="notice",
         kind="notice",
         period="2026-11-15",
@@ -2413,7 +2417,7 @@ def test_facts_contract_example_provider_and_missing_facts(tmp_path: Path):
 
     # Account-scoped artifact does not require account_ref
     a_acct = stage.add_bytes(
-        b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n",
+        SAMPLE_PDF,
         artifact_id="summary",
         kind="summary",
         period="2026",
@@ -2428,7 +2432,7 @@ def test_facts_contract_example_provider_and_missing_facts(tmp_path: Path):
 
     # 4. Missing account_ref/mask/product on a scope='one' artifact records facts_missing + diagnostic warning, still delivers
     a_missing = stage.add_bytes(
-        b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n",
+        SAMPLE_PDF,
         artifact_id="notice",
         kind="notice",
         period="2026-11-16",
@@ -2443,7 +2447,7 @@ def test_facts_contract_example_provider_and_missing_facts(tmp_path: Path):
 
     # A product (e.g. a portal hub) places a per-product document without an account number.
     a_product = stage.add_bytes(
-        b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n",
+        SAMPLE_PDF,
         artifact_id="notice",
         kind="notice",
         period="2026-11-17",
@@ -2477,7 +2481,7 @@ def test_facts_doc_type_preserves_provider_meta_and_emits_category(tmp_path: Pat
         ),
     )
     stage = api.Stage("sample-doctype", tmp_path / "stage", spec=spec)
-    pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+    pdf = SAMPLE_PDF
 
     # Provider sets meta['doc_type']: top-level doc_type preserves it, category holds catalog category
     a_card = stage.add_bytes(
@@ -2534,7 +2538,7 @@ def test_facts_fallback_title_never_uses_description_and_uses_spec_title_or_cate
         ),
     )
     stage = api.Stage("sample-titles", tmp_path / "stage", spec=spec)
-    pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+    pdf = SAMPLE_PDF
 
     a_desc = stage.add_bytes(pdf, artifact_id="current-pdf", kind="current-pdf", period="2026-11", filename="c.pdf")
     assert a_desc.title == "Statement (2026-11)"
@@ -2580,7 +2584,7 @@ def test_facts_product_slug_normalization_and_invalid_leaves_missing(tmp_path: P
         ),
     )
     stage = api.Stage("sample-hub", tmp_path / "stage", spec=spec)
-    pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+    pdf = SAMPLE_PDF
 
     a_ok = stage.add_bytes(
         pdf,
@@ -2637,7 +2641,7 @@ def test_facts_rename_artifact_recomputes_facts_and_clears_resolved_warning(tmp_
         ),
     )
     stage = api.Stage("sample-rename", tmp_path / "stage", spec=spec)
-    pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+    pdf = SAMPLE_PDF
 
     a1 = stage.add_bytes(pdf, artifact_id="notice", kind="notice", period="2026-11", filename="n1.pdf", scope="one")
     assert a1.facts_missing == ("account_ref",)
@@ -2682,7 +2686,7 @@ def test_facts_runtime_scope_preserves_account_ref_and_mask(tmp_path: Path):
     assert "placement" not in spec.to_dict()["artifacts"][0]
 
     stage = api.Stage("sample-runtime-facts", tmp_path / "stage", spec=spec)
-    pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+    pdf = SAMPLE_PDF
 
     # 1. scope="account" MUST still preserve account_ref and mask when present in meta
     a_acct = stage.add_bytes(

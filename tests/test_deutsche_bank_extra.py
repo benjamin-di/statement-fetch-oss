@@ -8,6 +8,8 @@ from typing import Any
 
 import pytest
 
+from pdf_fixtures import make_pdf
+from pdf_fixtures import make_pdf as _make_minimal_pdf
 from statement_fetch import api
 from statement_fetch.api import AccountsRequest, FetchRequest, Stage
 from statement_fetch.providers import deutsche_bank as db
@@ -183,7 +185,7 @@ class _FakeDBPage:
             idx = self.last_postbox_row
             self.downloaded_postbox_rows.append(idx)
             p = self._tmp_dir / f"postbox_doc_{idx}_{self._dl_seq}.pdf"
-            p.write_bytes(b"%PDF-1.4 synthetic postbox")
+            p.write_bytes(make_pdf(f"synthetic postbox {idx}"))
             return p
 
         # Extract active hash from self._hash
@@ -192,7 +194,7 @@ class _FakeDBPage:
             self.exported_hashes.append(h_part)
         if ".pdf" in suffixes:
             p = self._tmp_dir / f"Kontoumsaetze_100_1234567_00_{self._dl_seq}.pdf"
-            p.write_bytes(b"%PDF-1.4 synthetic db turnovers")
+            p.write_bytes(make_pdf("synthetic db turnovers"))
             return p
 
         self._csv_downloads += 1
@@ -748,7 +750,7 @@ def test_deutsche_bank_rejects_wrong_account_turnover_csv_and_pdf_with_decorator
         async def download(self, trigger, *, suffixes=(), timeout_s=30.0) -> Path:
             if ".pdf" in suffixes:
                 p = self._tmp_dir / self._pdf_fname
-                p.write_bytes(b"%PDF-1.4 synthetic wrong account turnover pdf")
+                p.write_bytes(make_pdf("synthetic wrong account turnover pdf"))
                 return p
             p = self._tmp_dir / self._csv_fname
             p.write_bytes(self._csv_bytes)
@@ -870,7 +872,7 @@ def test_deutsche_bank_positive_leading_zeros_decorators_and_card_behavior(tmp_p
         async def download(self, trigger, *, suffixes=(), timeout_s=30.0) -> Path:
             if ".pdf" in suffixes:
                 p = self._tmp_dir / "002-Kontoumsaetze_100_005551234_00_20261130 (2).pdf"
-                p.write_bytes(b"%PDF-1.4 synthetic matching turnover pdf")
+                p.write_bytes(make_pdf("synthetic matching turnover pdf"))
                 return p
             if "hash-card-7741" in self._hash:
                 p = self._tmp_dir / "003-Kartenumsaetze_7741_1 (1).csv"
@@ -1057,37 +1059,7 @@ def test_db_repeat_with_identity_or_currency_resolved_from_csv(tmp_path: Path, r
         assert b"Payment" in first.artifacts[0].path.read_bytes()
 
 
-def _make_minimal_pdf(label: str) -> bytes:
-    """Build a minimal structurally valid single-page PDF 1.4 with distinct text content."""
-    safe = label.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-    stream = f"BT /F1 12 Tf 72 720 Td ({safe}) Tj ET\n".encode("ascii")
-    objects = [
-        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-        (
-            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-            b"/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n"
-        ),
-        (
-            f"4 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii")
-            + stream
-            + b"endstream\nendobj\n"
-        ),
-        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
-    ]
-    buf = bytearray(b"%PDF-1.4\n")
-    offsets: list[int] = [0]
-    for obj in objects:
-        offsets.append(len(buf))
-        buf.extend(obj)
-    xref_pos = len(buf)
-    buf.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
-    for off in offsets[1:]:
-        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
-    buf.extend(
-        f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
-    )
-    return bytes(buf)
+
 
 
 class _PerRowPdfDBPage(_FakeDBPage):

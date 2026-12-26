@@ -23,6 +23,7 @@ from typing import Literal
 from urllib.parse import urlparse
 
 from ..api import (
+    read_pdf_text,
     AccountsRequest,
     ArtifactSpec,
     Click,
@@ -303,20 +304,9 @@ def _parse_header_period_text(text: str) -> _PeriodFact | None:
 
 def _extract_activity_pdf_header_facts(path: Path) -> tuple[str | None, _PeriodFact | None]:
     """Bounded pypdf read of authoritative Activity Statement header fields only."""
-    try:
-        from pypdf import PdfReader
-
-        reader = PdfReader(str(path))
-        pages = reader.pages[:_PDF_HEADER_MAX_PAGES]
-    except Exception:
-        return None, None
-
     page_text = ""
-    for page in pages:
-        try:
-            txt = (page.extract_text() or "")[:_PDF_HEADER_MAX_CHARS]
-        except Exception:
-            continue
+    for page in read_pdf_text(path, max_pages=_PDF_HEADER_MAX_PAGES):
+        txt = page[:_PDF_HEADER_MAX_CHARS]
         if _HDR_ACTIVITY_RE.search(txt):
             page_text = txt
             break

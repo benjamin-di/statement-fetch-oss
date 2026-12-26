@@ -13,15 +13,16 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from ._contracts import ValidationResult
+from ._pdf import validate_pdf_file
 from ._staging import load_manifest, sha256_file
 
 
 def validate_pdf(path: Path) -> ValidationResult:
-    raw = path.read_bytes()
-    if not raw.lstrip().startswith(b"%PDF-"):
-        return ValidationResult(valid=False, kind="pdf", error="missing %PDF- magic header")
-    if len(raw) >= 128 and b"%%EOF" not in raw[-4096:]:
-        return ValidationResult(valid=False, kind="pdf", error="missing %%EOF trailer (truncated PDF)")
+    outcome = validate_pdf_file(path)
+    if not outcome.valid:
+        return ValidationResult(valid=False, kind="pdf", error=outcome.error)
+    if outcome.restricted:
+        return ValidationResult(valid=True, kind="pdf", restricted=True)
     return ValidationResult(valid=True, kind="pdf")
 
 
@@ -125,6 +126,7 @@ class Inspection:
     summary: str
     error: str = ""
     rows: int = 0
+    restricted: bool = False
 
 
 def inspect_generic_file(path: Path) -> Inspection:
@@ -140,7 +142,8 @@ def inspect_generic_file(path: Path) -> Inspection:
         res = validate_pdf(path)
         if not res.valid:
             return Inspection("pdf", False, f"[PDF] {path.name}: INVALID ({res.error})", error=res.error)
-        return Inspection("pdf", True, f"[PDF] {path.name} ({size_kb:.1f} KB)")
+        limit = ", encrypted, validation restricted" if res.restricted else ""
+        return Inspection("pdf", True, f"[PDF] {path.name} ({size_kb:.1f} KB{limit})", restricted=res.restricted)
     if suffix == ".json":
         res = validate_json(path)
         if not res.valid:

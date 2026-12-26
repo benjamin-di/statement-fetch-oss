@@ -84,6 +84,7 @@ from ._playwright import (
     PlaywrightHost,
     PlaywrightHostPlugin,
 )
+from ._pdf import read_pdf_text
 from ._registry import PluginRegistry
 from ._runner import (
     evaluate_large_json,
@@ -201,6 +202,7 @@ __all__ = [
     "validate_csv",
     "validate_fetch_request",
     "validate_json",
+    "read_pdf_text",
     "validate_pdf",
     "validate_zip",
     "verify_manifest_artifacts",

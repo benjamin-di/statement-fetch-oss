@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.36.1] - 2026-12-27
+
+### Fixed
+- Keep public validation tests runnable with only the published package. The first public 2.36 release includes bounded PDF checks, restricted validation for encrypted files and provider header checks.
+
+### Upgrade
+- Action required: none.
+- Rollback: Compatible with 2.36.0. Public users can return to 2.35.0 with fewer PDF checks. Existing files and manifest version 1 are unchanged.
+
+## [2.36.0] - 2026-12-27
+
+### Changed
+- Validate PDF structure in a bounded worker before publication. Preserve encrypted documents and flag restricted validation.
+- Check statement header evidence and reject contradictory downloads without replacing an existing file. Keep valid siblings available for delivery.
+- Install pypdf by default. The existing optional dependency group remains available.
+
+### Upgrade
+- Action required: none.
+- Rollback: Compatible with 2.35.0. Existing documents and manifests remain readable. Earlier versions perform fewer validation checks.
+
 ## [2.35.0] - 2026-12-27
 
 ### Changed

@@ -777,6 +777,25 @@ class Stage:
     def coverage(self) -> dict[str, dict[str, Any]]:
         return deepcopy(self._coverage)
 
+    def _validate_download(
+        self, path: Path, size: int, validator: ValidatorFn | None, artifact_id: str,
+    ) -> ValidationResult:
+        if path.suffix.lower() == ".pdf":
+            # Custom validators can add source checks but cannot bypass structural parsing.
+            from ._validators import validate_pdf
+
+            result = validate_pdf(path)
+            if result.valid and not result.restricted and validator not in (None, validate_pdf):
+                assert validator is not None
+                result = validator(path)
+        else:
+            result = validator(path) if validator is not None else ValidationResult(valid=size > 0)
+        if result.restricted:
+            warning = f"pdf_restricted:{artifact_id}"
+            if warning not in self._warnings:
+                self._warnings.append(warning)
+        return result
+
     def add(
         self,
         src: Path,
@@ -860,7 +879,7 @@ class Stage:
                     h.update(chunk)
                     wf.write(chunk)
                     size_bytes += len(chunk)
-            val = eff_validator(tmp) if eff_validator is not None else ValidationResult(valid=size_bytes > 0)
+            val = self._validate_download(tmp, size_bytes, eff_validator, artifact_id)
             period_err = _check_authoritative_period(period, val)
             if period_err:
                 val = ValidationResult(
@@ -874,10 +893,18 @@ class Stage:
                     currency=val.currency,
                     error=period_err,
                 )
+            if not val.valid and (dest.suffix.lower() in {".pdf", ".zip"} or val.kind in {"pdf", "zip"}):
+                # Preserve the Artifact return contract for plugins without registering
+                # a nonexistent or unsafe path in this run's delivery manifest.
+                self.error(f"{artifact_id}: {period_err or 'document_validation_failed'}", artifact_id=artifact_id)
+                return Artifact(
+                    artifact_id=artifact_id, path=dest, name=safe_name, sha256=h.hexdigest(), bytes=size_bytes,
+                    provider=self.provider_id, kind=kind, period=period, currency=currency, valid=False,
+                    error=val.error or "invalid PDF",
+                )
             publish_exclusive_file(tmp, dest)
-        except BaseException:
+        finally:
             tmp.unlink(missing_ok=True)
-            raise
 
         if move and src_path != dest:
             src_path.unlink(missing_ok=True)
@@ -1058,13 +1085,10 @@ class Stage:
             if eff_validator is None:
                 eff_validator = art_spec.validator
         size_bytes = dest.stat().st_size
-        val = eff_validator(dest) if eff_validator is not None else ValidationResult(valid=size_bytes > 0)
+        val = self._validate_download(dest, size_bytes, eff_validator, artifact_id)
         period_err = _check_authoritative_period(period, val)
         if not val.valid or period_err:
-            if expected_sha256 is not None:
-                return None
-            # Remove the invalid prior staged file so the provider can re-download and re-stage cleanly.
-            dest.unlink(missing_ok=True)
+            # An existing file is user data even when it cannot be parsed.
             return None
         digest = sha256_file(dest)
         if expected_sha256 is not None and digest != expected_sha256:
@@ -1154,6 +1178,8 @@ class Stage:
         for idx, art in enumerate(self._artifacts):
             if art.name != old_name:
                 continue
+            if Path(safe_new).suffix.lower() in {".pdf", ".zip"} and art.path.suffix.lower() != Path(safe_new).suffix.lower():
+                raise ValueError("Cannot rename an unchecked artifact to a document format")
             raw_new = self.root / safe_new
             if raw_new.is_symlink():
                 raise ValueError(f"Refusing to rename over symlink destination: {safe_new!r}")

@@ -24,6 +24,7 @@ PUBLIC_PYTHON_FILES = [
     ROOT / "src/statement_fetch/_contracts.py",
     ROOT / "src/statement_fetch/_diagnostics.py",
     ROOT / "src/statement_fetch/_helpers.py",
+    ROOT / "src/statement_fetch/_pdf.py",
     ROOT / "src/statement_fetch/_playwright.py",
     ROOT / "src/statement_fetch/_registry.py",
     ROOT / "src/statement_fetch/_runner.py",
@@ -54,12 +55,15 @@ PRIVATE_MODULES = frozenset({
 })
 
 PUBLIC_TEST_FILES = [
+    ROOT / "tests/pdf_fixtures.py",
     ROOT / "tests/test_accounts_library_sink.py",
     ROOT / "tests/test_agent_device_host.py",
     ROOT / "tests/test_async_core_and_example.py",
     ROOT / "tests/test_deutsche_bank_extra.py",
     ROOT / "tests/test_ibkr_provider.py",
     ROOT / "tests/test_paypal_provider.py",
+    ROOT / "tests/test_pdf_stage.py",
+    ROOT / "tests/test_pdf_validation.py",
     ROOT / "tests/test_public_hygiene.py",
     ROOT / "tests/test_revolut_provider.py",
 ]
@@ -106,6 +110,7 @@ def test_public_core_has_no_rfc1918_iban_or_private_seam():
         assert not _RFC1918_RE.search(text), f"RFC1918 IP literal found in {path}"
         assert not _IBAN_RE.search(text), f"IBAN-like literal found in {path}"
     for path in PUBLIC_TEST_FILES:
+        assert not (_imported_statement_fetch_targets(path) & PRIVATE_MODULES), path
         assert path.is_file(), f"Missing expected public test file: {path}"
         text = path.read_text(encoding="utf-8")
         assert not _RFC1918_RE.search(text), f"RFC1918 IP literal found in {path}"

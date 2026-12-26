@@ -37,6 +37,7 @@ from ..api import (
     format_artifact_filename,
     is_allowed_post_login_url,
     page_states_empty,
+    read_pdf_text,
     resolve_auto_widen as _resolve_auto_widen,
     sha256_file,
     slugify_doc_part,
@@ -394,6 +395,142 @@ def _extract_rels_from_db_csv_bytes(raw_bytes: bytes) -> set[str]:
                     found.add(_normalize_db_rel(branch[1] + branch[2]))
         break
     return found
+
+
+_PDF_HEADER_MAX_LINES = 45
+_PDF_HEADER_MAX_CHARS = 3000
+_DB_PDF_BODY_STOP_RE = re.compile(
+    r"(?i)\b(?:buchungstag|booking\s+date|wertstellung|beg[uü]nstigter|auftraggeber|verwendungszweck|"
+    r"umsatzdetails|transaktionsdetails|umsatzliste)\b"
+)
+_DB_PDF_COUNTERPARTY_LINE_RE = re.compile(
+    r"(?i)\b(?:beg[uü]nstigter|auftraggeber|empf[aä]nger|zahlungsempf[aä]nger|zahlungspflichtiger|"
+    r"gegenkonto|counterparty|beneficiary|remitter|recipient)\b"
+)
+_DB_PDF_IBAN_LABEL_RE = re.compile(r"(?i)(?:^|\b)iban\b\s*[:#-]?\s*(.*)$")
+_DB_PDF_IBAN_VAL_RE = re.compile(r"\bDE\d{2}(?:[\s-]*\d{4}){4}[\s-]*\d{2}\b", re.IGNORECASE)
+_DB_PDF_ACCT_LABEL_RE = re.compile(
+    r"(?i)(?:^|\b)(?:filial-/kontonummer|kontonummer|konto-?nr\.?|depotnummer|depot-?nr\.?|konto)\b\s*[:#-]?\s*(.*)$"
+)
+_DB_PDF_BRANCH_ACCT_RE = re.compile(r"\b\d{3}[\s/]+(\d{5,10})[\s/]+(\d{2})\b")
+_DB_PDF_DATE_TOKEN_PAT = r"(?:\d{1,2}\.\d{1,2}\.20\d{2}|20\d{2}-\d{2}-\d{2})"
+_DB_PDF_DATE_RANGE_VAL_RE = re.compile(
+    rf"(?i)\b({_DB_PDF_DATE_TOKEN_PAT})\s*(?:-|–|—|bis(?:\s+zum)?|to)\s*({_DB_PDF_DATE_TOKEN_PAT})\b"
+)
+_DB_PDF_DATE_LABEL_RE = re.compile(
+    r"(?i)(?:^|\b)(?:datum|erstellt\s+am|ausstellungsdatum|rechnungsdatum|"
+    r"(?:kontoauszug|kontoabrechnung|kontostandsmitteilung|jahresdepotauszug)\s+(?:nr\.?\s*\S+\s+)?(?:vom|zum)|"
+    r"stichtag|stand)\b\s*[:#-]?\s*(.*)$"
+)
+_DB_PDF_RANGE_LABEL_RE = re.compile(
+    r"(?i)(?:^|\b)(?:abrechnungszeitraum|zeitraum|period|ums[aä]tze\s+vom)\b\s*[:#-]?\s*(.*)$"
+)
+
+
+def _extract_db_pdf_header_facts(
+    path: Path,
+) -> tuple[Literal["ok", "unreadable"], set[str], set[date], set[tuple[date, date]]]:
+    """Bounded first-page header extraction for Deutsche Bank PDFs (ignores transaction body & counterparties)."""
+    pages = read_pdf_text(path, max_pages=1)
+    if not pages or not (pages[0] or "").strip():
+        return "unreadable", set(), set(), set()
+
+    header_lines: list[str] = []
+    for raw_ln in pages[0][:_PDF_HEADER_MAX_CHARS].splitlines()[:_PDF_HEADER_MAX_LINES]:
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if _DB_PDF_BODY_STOP_RE.search(ln) or _DB_PDF_COUNTERPARTY_LINE_RE.search(ln):
+            break
+        header_lines.append(ln)
+
+    rels: set[str] = set()
+    dates: set[date] = set()
+    ranges: set[tuple[date, date]] = set()
+    for idx, ln in enumerate(header_lines):
+        nxt = header_lines[idx + 1] if idx + 1 < len(header_lines) else ""
+        m_iban = _DB_PDF_IBAN_LABEL_RE.search(ln)
+        if m_iban:
+            tail = m_iban.group(1).strip() or nxt
+            for m_val in _DB_PDF_IBAN_VAL_RE.finditer(tail):
+                rel = _normalize_db_rel(_extract_postbox_rel(m_val.group(0)))
+                if rel:
+                    rels.add(rel)
+        m_acct = _DB_PDF_ACCT_LABEL_RE.search(ln)
+        if m_acct:
+            tail = m_acct.group(1).strip() or nxt
+            for m_br in _DB_PDF_BRANCH_ACCT_RE.finditer(tail):
+                rel = _normalize_db_rel(m_br.group(1) + m_br.group(2))
+                if rel:
+                    rels.add(rel)
+        m_rng = _DB_PDF_RANGE_LABEL_RE.search(ln)
+        if m_rng:
+            raw_tail = m_rng.group(1).strip()
+            range_probe = f"{raw_tail} {nxt}".strip() if raw_tail else nxt
+            m_val_rng = _DB_PDF_DATE_RANGE_VAL_RE.match(range_probe)
+            if m_val_rng:
+                sd = _parse_postbox_date(m_val_rng.group(1))
+                ed = _parse_postbox_date(m_val_rng.group(2))
+                if sd is not None and ed is not None and sd <= ed:
+                    ranges.add((sd, ed))
+            continue
+        m_dt = _DB_PDF_DATE_LABEL_RE.search(ln)
+        if m_dt:
+            raw_tail = m_dt.group(1).strip()
+            range_probe = f"{raw_tail} {nxt}".strip() if raw_tail else nxt
+            m_val_rng = _DB_PDF_DATE_RANGE_VAL_RE.match(range_probe)
+            if m_val_rng:
+                sd = _parse_postbox_date(m_val_rng.group(1))
+                ed = _parse_postbox_date(m_val_rng.group(2))
+                if sd is not None and ed is not None and sd <= ed:
+                    ranges.add((sd, ed))
+                continue
+            tail = raw_tail or nxt
+            dt = _parse_postbox_date(tail)
+            if dt is not None:
+                dates.add(dt)
+    return "ok", rels, dates, ranges
+
+
+def _check_db_pdf_identity(
+    stage: Stage,
+    path: Path,
+    *,
+    artifact_id: str,
+    expected_rel: str = "",
+    expected_date: date | None = None,
+    expected_range: tuple[date, date] | None = None,
+) -> bool:
+    """Reject only positive first-page header contradictions; note uncertainty without rejecting."""
+    status, rels, dates, ranges = _extract_db_pdf_header_facts(path)
+    if status == "unreadable":
+        stage.note("pdf_identity", f"artifact={artifact_id} status=unreadable")
+        return True
+
+    exp_rel = _normalize_db_rel(expected_rel)
+    if exp_rel and len(rels) == 1 and next(iter(rels)) != exp_rel:
+        return False
+    if expected_date is not None and len(dates) == 1 and next(iter(dates)) != expected_date:
+        return False
+    if expected_range is not None and len(ranges) == 1:
+        hdr_start, hdr_end = next(iter(ranges))
+        exp_start, exp_end = expected_range
+        if hdr_start < exp_start or hdr_end > exp_end:
+            return False
+
+    if (
+        (exp_rel and len(rels) > 1)
+        or (expected_date is not None and len(dates) > 1)
+        or (expected_range is not None and len(ranges) > 1)
+    ):
+        stage.note("pdf_identity", f"artifact={artifact_id} status=ambiguous")
+    elif (
+        (exp_rel and not rels)
+        or (expected_date is not None and not dates)
+        or (expected_range is not None and not ranges)
+    ):
+        stage.note("pdf_identity", f"artifact={artifact_id} status=unverified")
+    return True
 
 
 def _db_rel_fact(rel: str) -> dict[str, str]:
@@ -922,13 +1059,31 @@ class DeutscheBankProvider:
                 )
             )
             item_product = "card" if use_card_naming else _db_account_kind(product_name, rel)
+
+            def _validate_reused_turnover_pdf(
+                path: Path,
+                *,
+                _rel: str = rel,
+                _start: date = cur_start,
+                _end: date = end_date,
+            ) -> ValidationResult:
+                if not _check_db_pdf_identity(
+                    stage,
+                    path,
+                    artifact_id=artifact_id,
+                    expected_rel=_rel,
+                    expected_range=(_start, _end),
+                ):
+                    return ValidationResult(valid=False, kind="pdf", error="pdf_identity_mismatch")
+                return ValidationResult(valid=True, kind="pdf")
+
             if skip_existing and rel and expected_name not in used_names and stage._reuse_from_manifest(
                 expected_name,
                 artifact_id=artifact_id,
                 kind=kind_slug,
                 period=period_str,
                 currency=currency,
-                validator=_validate_db_csv if export_kind == "csv" else None,
+                validator=_validate_db_csv if export_kind == "csv" else _validate_reused_turnover_pdf,
                 scope="one",
                 meta={"rel": rel, "scope": "one", "product": item_product, **_db_rel_fact(rel)},
             ) is not None:
@@ -981,6 +1136,18 @@ class DeutscheBankProvider:
                     stage.skip(artifact_id, "downloaded_account_mismatch", exhausted=False)
                     stage.error("Turnover account does not match selection", artifact_id=artifact_id)
                     return
+
+            if export_kind == "pdf" and not _check_db_pdf_identity(
+                stage,
+                dl,
+                artifact_id=artifact_id,
+                expected_rel=rel,
+                expected_range=(cur_start, end_date),
+            ):
+                dl.unlink(missing_ok=True)
+                stage.skip(artifact_id, "pdf_identity_mismatch", exhausted=False)
+                stage.error("Turnover PDF identity does not match selection", artifact_id=artifact_id)
+                return
 
             dl_rel = extracted_fn_rel or rel
             dest_name = (
@@ -1475,6 +1642,19 @@ class DeutscheBankProvider:
                         any_row_failed = True
                         reason_prefix = skip_reason or "viewer_timeout"
                         stage.skip(art, f"{reason_prefix}:{row['name']}:{doc_date_iso}", exhausted=False)
+                        continue
+
+                    if not _check_db_pdf_identity(
+                        stage,
+                        dl,
+                        artifact_id=art,
+                        expected_rel=row_rel,
+                        expected_date=row["date"],
+                    ):
+                        dl.unlink(missing_ok=True)
+                        stage.skip(art, "pdf_identity_mismatch", exhausted=False)
+                        stage.error("Postbox PDF identity does not match listing", artifact_id=art)
+                        unresolved[row_rel] = "pdf_identity_mismatch"
                         continue
 
                     outcome = _stage_postbox_download(

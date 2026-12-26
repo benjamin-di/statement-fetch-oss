@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..api import (
+    read_pdf_text,
     AndroidDevice,
     AndroidTarget,
     ArtifactSpec,
@@ -148,17 +149,7 @@ def _try_make_date(year_s: str, month_token: str, day_s: str) -> date | None:
 
 def _extract_revolut_pdf_period(path: Path) -> tuple[date, date] | None:
     """Extract the explicit `(start, end)` statement period from a Revolut PDF, if present."""
-    try:
-        from pypdf import PdfReader
-
-        reader = PdfReader(str(path))
-    except Exception:
-        return None
-    for page in reader.pages:
-        try:
-            txt = page.extract_text() or ""
-        except Exception:
-            continue
+    for txt in read_pdf_text(path, max_pages=3):
         if not txt:
             continue
         for idx, pat in enumerate(_PDF_PERIOD_PATTERNS):
@@ -1471,7 +1462,7 @@ class RevolutProvider:
                 done = completed_chunks[aid]
                 total = aid_chunks[aid]
                 vi = [(s.isoformat(), e.isoformat()) for s, e in done]
-                if aid in failed_aids:
+                if aid in failed_aids or not stage.artifact_clean(aid):
                     cov_from = min(s for s, _ in done).isoformat() if done else ""
                     cov_to = max(e for _, e in done).isoformat() if done else ""
                     stage.record_coverage(
@@ -1665,7 +1656,11 @@ class RevolutProvider:
                             if skip_reason in _STRUCTURAL_EMPTY_REASONS:
                                 structural_skips[group_key] = skip_reason
                                 for grp_aid, _ in group_items:
-                                    if grp_aid not in failed_aids and len(completed_chunks[grp_aid]) < len(aid_chunks[grp_aid]):
+                                    if (
+                                        grp_aid not in failed_aids
+                                        and stage.artifact_clean(grp_aid)
+                                        and len(completed_chunks[grp_aid]) < len(aid_chunks[grp_aid])
+                                    ):
                                         stage.skip(grp_aid, skip_reason)
                                         completed_chunks[grp_aid] = list(aid_chunks[grp_aid])
                                 current_screen = None
@@ -1793,7 +1788,7 @@ class RevolutProvider:
                             continue
 
                     validator = validate_csv if meta.fmt == "csv" else validate_pdf
-                    stage.add(
+                    staged = stage.add(
                         pulled,
                         artifact_id=aid,
                         kind=meta.kind,
@@ -1804,7 +1799,8 @@ class RevolutProvider:
                         meta=row_meta,
                         validator=validator,
                     )
-                    completed_chunks[aid].append((chunk_start, chunk_end))
+                    if staged.valid:
+                        completed_chunks[aid].append((chunk_start, chunk_end))
 
         if current_screen is not None:
             with contextlib.suppress(Exception):
