@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.41.0] - 2026-12-27
+
+### Added
+
+- Opt in to running a separately installed PaperPull 0.82.0 app for Chase, Charles Schwab or Amazon. Preview the plan, run a pilot, resume or explicitly confirm a full collection.
+- Reconcile saved files after incomplete or interrupted runs. Keep provider counts separate from archive delivery and portal coverage.
+
+### Fixed
+
+- Avoid falsely reporting an unchanged archive file as modified on Windows when the path and file handle report different timestamps.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: Compatible with 2.40.0. Stop external runs before downgrading. The archive format is unchanged. Use paperpull reconcile to process any remaining files.
+
 ## [2.40.0] - 2026-12-27
 
 ### Added

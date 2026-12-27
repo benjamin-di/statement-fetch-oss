@@ -1,4 +1,4 @@
-"""Offline PaperPull operations. Never invoke a portal or import provider code."""
+"""Offline archive commands and an explicitly enabled external producer."""
 
 from __future__ import annotations
 
@@ -28,6 +28,17 @@ from .catalog import CATALOG, UPSTREAM_VERSION
 from .discovery import discover, load_sources
 
 _ACTIONS = {
+    "execution_disabled": "Enable trusted external execution explicitly before running.",
+    "installation_required": "Set STATEMENT_FETCH_PAPERPULL_HOME to the trusted checkout.",
+    "execution_config_required": "Select a private sources TOML with --config.",
+    "provider_partial": "Review the incomplete run in PaperPull and retry with --resume.",
+    "provider_failed": "Check the external PaperPull installation and retry.",
+    "provider_sign_in_required": "Sign in using PaperPull, then retry.",
+    "provider_result_missing": "Check the PaperPull version and run summary before retrying.",
+    "provider_timeout": "Review the saved files and use --resume or increase --timeout.",
+    "invalid_timeout": "Set --timeout to 1 through 3600 seconds.",
+    "cancelled": "Review saved files before resuming the interrupted run.",
+    "source_busy": "Wait for the other writer to finish before retrying.",
     "work_limit": "Run reconcile again to continue the batch.",
     "missing_file": "Check the mount or add an explicit path map, then reconcile.",
     "index_not_found": "Restore the index or check the configured profile.",
@@ -45,8 +56,83 @@ _ACTIONS = {
 }
 
 
+def _storage(p: argparse.ArgumentParser) -> None:
+    storage = p.add_mutually_exclusive_group()
+    storage.add_argument(
+        "--archive",
+        type=Path,
+        help="Private local archive including its journal.",
+    )
+    storage.add_argument(
+        "--state-dir",
+        type=Path,
+        help="Existing journal or private direct-delivery state.",
+    )
+
+
+def _delivery(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--limit",
+        type=int,
+        default=1000,
+        help="Maximum archive acquisitions and sends per source.",
+    )
+    p.add_argument(
+        "--upload",
+        action="store_true",
+        help="Deliver to the archive-only endpoint.",
+    )
+
+
 def configure(parser: argparse.ArgumentParser) -> None:
     sub = parser.add_subparsers(dest="operation", required=True)
+    run_parser = sub.add_parser(
+        "run",
+        allow_abbrev=False,
+        help="Run one enabled external provider and reconcile its output.",
+        description="Run an externally installed Chase, Schwab or Amazon app. The default is a pilot.",
+    )
+    run_parser.add_argument("provider", help="Exact provider slug.")
+    run_parser.add_argument(
+        "--profile", help="Exact configured profile, required when ambiguous."
+    )
+    run_parser.add_argument(
+        "--config", type=Path, help="Private TOML source definitions."
+    )
+    modes = run_parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--pilot",
+        action="store_const",
+        const="pilot",
+        dest="mode",
+        help="Run PaperPull's pilot (default).",
+    )
+    modes.add_argument(
+        "--resume",
+        action="store_const",
+        const="resume",
+        dest="mode",
+        help="Resume an interrupted run.",
+    )
+    modes.add_argument(
+        "--all",
+        action="store_const",
+        const="all",
+        dest="mode",
+        help="Confirm and download all in-scope documents for this profile without prompting.",
+    )
+    run_parser.set_defaults(mode="pilot", root=None, source=None)
+    run_parser.add_argument(
+        "--timeout", type=int, default=900, help="Provider runtime in seconds (1–3600)."
+    )
+    run_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Check the plan without launching or writing.",
+    )
+    run_parser.add_argument("--json", action="store_true", dest="json_output")
+    _storage(run_parser)
+    _delivery(run_parser)
     for name, description in [
         ("list", "List catalog entries or discovered sources."),
         (
@@ -76,30 +162,16 @@ def configure(parser: argparse.ArgumentParser) -> None:
         select.add_argument("--source", help="Configured alias or opaque source ID.")
         p.add_argument("--json", action="store_true", dest="json_output")
         if name not in {"list", "doctor"}:
-            storage = p.add_mutually_exclusive_group()
-            storage.add_argument(
-                "--archive",
-                type=Path,
-                help="Private local archive including its journal.",
-            )
-            storage.add_argument(
-                "--state-dir",
-                type=Path,
-                help="Existing journal or private direct-delivery state.",
-            )
-        if name in {"import", "reconcile", "doctor"}:
+            _storage(p)
+        if name == "doctor":
             p.add_argument(
                 "--limit",
                 type=int,
                 default=1000,
-                help="Maximum acquisitions and sends per source.",
+                help="Maximum files to check per source.",
             )
         if name in {"import", "reconcile"}:
-            p.add_argument(
-                "--upload",
-                action="store_true",
-                help="Deliver to the archive-only endpoint.",
-            )
+            _delivery(p)
             p.add_argument(
                 "--dry-run",
                 action="store_true",
@@ -142,6 +214,13 @@ def _run(args: argparse.Namespace, result: dict[str, Any]) -> Report:
         and os.environ.get("STATEMENT_FETCH_PAPERPULL_CONFIG")
     ):
         args.config = Path(os.environ["STATEMENT_FETCH_PAPERPULL_CONFIG"])
+    if op == "run":
+        if os.getenv("STATEMENT_FETCH_PAPERPULL_EXECUTE") != "1":
+            raise ValueError("execution_disabled")
+        if not args.config:
+            raise ValueError("execution_config_required")
+        if not 1 <= args.timeout <= 3600:
+            raise ValueError("invalid_timeout")
     if args.provider and args.provider not in CATALOG:
         raise ValueError("unknown_provider")
     if op in ("import", "reconcile") and not (args.all or args.source or args.provider):
@@ -155,6 +234,10 @@ def _run(args: argparse.Namespace, result: dict[str, Any]) -> Report:
         if (not args.provider or s.provider == args.provider)
         and (not args.source or args.source in (s.id, source_key(s)))
     ]
+    if op == "run":
+        from .launch import select_source
+
+        sources = [select_source(inputs, args.provider, args.profile)]
     if inputs and not sources:
         raise ValueError("source_not_found")
     out = Report()
@@ -196,7 +279,7 @@ def _run(args: argparse.Namespace, result: dict[str, Any]) -> Report:
     dest = (
         Destination.from_env() if getattr(args, "upload", False) and not dry else None
     )
-    if op != "list" and not dry:
+    if op == "run" or (op != "list" and not dry):
         for source in inputs:
             check_root(state, source)
     for source in sources:
@@ -207,33 +290,65 @@ def _run(args: argparse.Namespace, result: dict[str, Any]) -> Report:
         if op == "list":
             continue
         report = Report()
-        try:
-            if op == "verify":
-                with Journal(state) as j, j.lock(source):
-                    report.counts["rebuilt"] = rebuild(j, source)
-                verified = inspect(state, verify=True, sids={sid})
-                report.counts["verified"] = verified.counts["verified"]
-                report.reasons.update(verified.reasons)
-            else:
-                report = reconcile(
-                    source,
-                    scan,
-                    state,
-                    local=bool(archive),
-                    destination=dest,
-                    limit=args.limit,
-                    full=getattr(args, "full", False),
-                    dry_run=dry,
-                    resume_upload=op == 'reconcile',
-                )
-        except (OSError, ValueError, sqlite3.Error) as exc:
-            report.reasons[reason(exc)] += 1
+        if op == "run":
+            from .runner import run_external
+
+            execution: dict[str, Any] = {"mode": args.mode}
+            result["execution"] = execution
+            report = run_external(
+                source,
+                state,
+                args.mode,
+                args.timeout,
+                dry,
+                bool(archive),
+                dest,
+                args.limit,
+                execution,
+            )
+        else:
+            report = _offline(args, source, state, archive, dest, dry)
         if op == "doctor":
             entry["selectors"] = sorted(report.selectors)
         entry.update(counts=report.counts, reasons=report.reasons)
         out.counts.update(report.counts)
         out.reasons.update(report.reasons)
     return out
+
+
+def _offline(
+    args: argparse.Namespace,
+    source: ArchiveSource,
+    state: Path,
+    archive: Path | None,
+    dest: Destination | None,
+    dry: bool,
+) -> Report:
+    report = Report()
+    op = args.operation
+    sid = source_key(source)
+    try:
+        if op == "verify":
+            with Journal(state) as j, j.lock(source):
+                report.counts["rebuilt"] = rebuild(j, source)
+            verified = inspect(state, verify=True, sids={sid})
+            report.counts["verified"] = verified.counts["verified"]
+            report.reasons.update(verified.reasons)
+        else:
+            report = reconcile(
+                source,
+                scan,
+                state,
+                local=bool(archive),
+                destination=dest,
+                limit=args.limit,
+                full=getattr(args, "full", False),
+                dry_run=dry,
+                resume_upload=op == "reconcile",
+            )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        report.reasons[reason(exc)] += 1
+    return report
 
 
 def run(args: argparse.Namespace) -> int:
@@ -249,6 +364,8 @@ def run(args: argparse.Namespace) -> int:
     try:
         out = _run(args, result)
         rc = EXIT_PARTIAL if out.reasons else EXIT_OK
+        if "cancelled" in out.reasons:
+            rc = 130
     except (ValueError, OSError, sqlite3.Error) as exc:
         out.reasons[reason(exc)] += 1
         rc = EXIT_USAGE if isinstance(exc, ValueError) else EXIT_ERROR
@@ -272,6 +389,9 @@ def run(args: argparse.Namespace) -> int:
     if args.json_output:
         print(json.dumps(result, sort_keys=True))
     else:
+        if "execution" in result:
+            info = result["execution"]
+            print(f"Provider {info['mode']}  {info.get('status', 'not started')}")
         for slug, entry in result.get("providers", {}).items():
             print(slug, entry["schema"], entry["maturity"], entry["name"], sep="  ")
         for entry in result["sources"]:

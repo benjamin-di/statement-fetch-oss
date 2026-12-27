@@ -221,6 +221,7 @@ def reconcile(
     full: bool = False,
     dry_run: bool = False,
     resume_upload: bool = True,
+    before_scan: Callable[[], str | None] | None = None,
 ) -> Report:
     out = Report()
     if limit < 1:
@@ -262,6 +263,12 @@ def reconcile(
                 "INSERT INTO scans(sid,started) VALUES(?,?)", (sid, int(time.time()))
             ).lastrowid
             assert scan is not None
+        # A producer runs once under the writer lock, after destination checks.
+        # Incomplete collection can still yield valid files, never a complete scan.
+        if before_scan is not None:
+            issue = before_scan()
+            if issue:
+                out.reasons[issue] += 1
         items = _inventory(source, reader, out)
         cursor = j.db.execute(
             "SELECT next_item FROM cursors WHERE sid=?", (sid,)

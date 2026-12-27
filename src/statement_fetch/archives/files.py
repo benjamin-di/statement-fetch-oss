@@ -83,8 +83,13 @@ def _open_fd(path: Path) -> int:
         os.close(parent)
 
 
-def _version(info: os.stat_result) -> tuple[int, ...]:
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+def _version(info: os.stat_result, *, cross_api: bool = False) -> tuple[int, ...]:
+    common = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+    # Windows can expose different ctime values via lstat and fstat.
+    # Still compare each API's full version before and after the read.
+    if cross_api and os.name == "nt":
+        return common
+    return (*common, info.st_ctime_ns)
 
 
 def read_file(path: Path, roots: tuple[Path, ...], limit: int) -> bytes:
@@ -96,7 +101,9 @@ def read_file(path: Path, roots: tuple[Path, ...], limit: int) -> bytes:
     fd = _open_fd(path)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or _version(info) != _version(initial):
+        if not stat.S_ISREG(info.st_mode) or _version(
+            info, cross_api=True
+        ) != _version(initial, cross_api=True):
             raise ValueError("source_changed")
         buf = bytearray()
         while len(buf) <= info.st_size:
@@ -107,7 +114,7 @@ def read_file(path: Path, roots: tuple[Path, ...], limit: int) -> bytes:
         if (
             len(buf) != info.st_size
             or _version(os.fstat(fd)) != _version(info)
-            or _version(_plain_stat(path)) != _version(info)
+            or _version(_plain_stat(path)) != _version(initial)
         ):
             raise ValueError("source_changed")
         return bytes(buf)

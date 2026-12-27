@@ -286,3 +286,62 @@ and the upload limit is 32 MiB. Companions such as CSVs are reported separately.
 Check PaperPull for missing, waiting or conflicting records. Preserve a damaged
 copy for inspection and restore from backup before retrying. No order history
 or unverified filename is proof of a statement.
+
+## Run an external PaperPull app
+
+Only `paperpull run` starts an external process. It is disabled by default.
+The first release supports exactly `chase`, `schwab` and `amazon`. The larger
+archive catalog is unchanged. Qualification covers the command line and
+offline archive behavior. Live sign-in and provider availability depend on
+PaperPull and the institution.
+
+1. Prepare a trusted, separate PaperPull **0.82.0** checkout. Use its own
+   setup to install an app environment in `apps/<slug>/.venv` or the shared
+   `gui/.venv`. Open and sign in to the right profile using PaperPull.
+2. Use a private source TOML as in the archive example. Match the profile
+   exactly. Either `primary` or `default` selects `config.json`. Use only one.
+   A named profile selects `config.NAME.json`. Give each profile its own output
+   directory, browser profile and port. Specify `output_dir` in the app config
+   as an absolute path or a path relative to its app folder. It must match
+   the catalog index directory in the TOML. Avoid links and renamed indexes.
+3. Enable execution only for the intended shell or job. Point the home
+   variable at the checkout containing `VERSION`, `apps` and `gui`. Treat it
+   and its environments as executable code. Version checks do not authenticate
+   a checkout. Never point this variable at an archive received from someone else.
+
+```bash
+export STATEMENT_FETCH_PAPERPULL_HOME=/opt/paperpull
+export STATEMENT_FETCH_PAPERPULL_CONFIG=/private/sources.toml
+export STATEMENT_FETCH_PAPERPULL_EXECUTE=1
+
+statement-fetch paperpull run chase --profile primary --dry-run
+statement-fetch paperpull run chase --profile primary --pilot --archive ./originals
+statement-fetch paperpull run chase --profile primary --resume --archive ./originals --json
+unset STATEMENT_FETCH_PAPERPULL_EXECUTE
+```
+
+Omit the profile only when one configured source matches. The default is a
+pilot. **`--all` confirms a full download for the selected profile** and passes
+PaperPull's confirmation flag. The archive `--limit` bounds reconciliation
+work only. A pilot may still reconcile older files in that profile. Preview
+checks the launch plan without running the app, writing state or testing login.
+
+Use `--archive`, `--upload` or both for the first run. Reuse the same journal
+on subsequent runs. Like `reconcile`, `run` resumes saved upload destinations.
+For offline-only work use `import` without `--upload`. The app runs without
+console input. Its logs stay with PaperPull. The launcher discards raw output,
+accepts only counts marked for this run and never passes library credentials
+through the child environment. It does not sandbox the app or control its browser.
+
+The provider timeout defaults to 900 seconds (`--timeout 1` through
+`--timeout 3600`). Cleanup and reconciliation follow the provider timeout.
+Exit 4 means collection or reconciliation needs attention, even if some files
+were saved. Cancellation returns 130 after reconciling available files. After
+a forced shutdown use `paperpull reconcile` with the same config and journal
+before deciding whether to resume. Archive acceptance never updates portal
+coverage. The JSON `execution` object reports provider status separately from
+archive `counts` and `reasons`.
+
+PaperPull is an independent project distributed under its own license.
+This integration uses its name for compatibility. It does not bundle, install,
+update or import PaperPull code.

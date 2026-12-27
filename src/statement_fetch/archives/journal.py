@@ -72,6 +72,31 @@ def _sync_dir(path: Path) -> None:
             os.close(fd)
 
 
+@contextmanager
+def exclusive_lock(lock: Path) -> Iterator[None]:
+    """Hold a nonblocking lock in an already validated private directory."""
+    if lock.is_symlink():
+        raise ValueError("unsafe_lock")
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("unsafe_lock")
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise ValueError("source_busy") from None
+        yield
+    finally:
+        os.close(fd)
+
+
 class Journal:
     def __init__(self, root: Path):
         self.root = root.absolute()
@@ -108,27 +133,9 @@ class Journal:
         folder = self.root / sid
         private_directory(folder)
         lock = folder / "writer.lock"
-        if lock.is_symlink():
-            raise ValueError("unsafe_lock")
-        fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise ValueError("unsafe_lock")
-            try:
-                if sys.platform == "win32":
-                    import msvcrt
-
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                raise ValueError("source_busy") from None
+        with exclusive_lock(lock):
             self._recover(sid)
             yield folder
-        finally:
-            os.close(fd)
 
     def _recover(self, sid: str) -> None:
         for row in self.db.execute(

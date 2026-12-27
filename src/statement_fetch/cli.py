@@ -898,7 +898,7 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     from .paperpull.cli import configure
-    configure(sub.add_parser("paperpull", help="Discover, validate and reconcile existing PaperPull archives."))
+    configure(sub.add_parser("paperpull", help="Inspect or reconcile archives, or run a qualified external PaperPull app."))
 
     ft = sub.add_parser("fetch", help="Fetch statements from an automated provider (e.g. example-bank).")
     ft.add_argument("provider", help="Provider id (see `statement-fetch providers`).")

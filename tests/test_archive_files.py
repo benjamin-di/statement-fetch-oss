@@ -59,3 +59,43 @@ def test_detect_source_replaced_during_read(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setattr(os, "read", replace)
     with pytest.raises(ValueError):
         read_file(source, (tmp_path,), 99)
+
+
+@pytest.mark.parametrize("change", ["none", "path", "handle", "identity", "mtime"])
+def test_windows_path_and_handle_timestamps(tmp_path, monkeypatch, change):
+    """Windows path and handle metadata can expose different ctime values."""
+    from types import SimpleNamespace
+
+    from statement_fetch.archives import files
+
+    path = tmp_path / "stable"
+    path.write_bytes(b"abc")
+    calls = {"path": 0, "handle": 0}
+
+    def observed(info, api):
+        calls[api] += 1
+        return SimpleNamespace(
+            st_mode=info.st_mode,
+            st_dev=info.st_dev,
+            st_ino=info.st_ino + int(change == "identity" and api == "handle"),
+            st_size=info.st_size,
+            st_mtime_ns=info.st_mtime_ns + int(change == "mtime" and api == "handle"),
+            st_ctime_ns=(1 if api == "path" else 2) + int(change == api and calls[api] > 1),
+        )
+
+    class Windows:
+        name = "nt"
+
+        def fstat(self, fd):
+            return observed(os.fstat(fd), "handle")
+
+        def __getattr__(self, key):
+            return getattr(os, key)
+
+    monkeypatch.setattr(files, "os", Windows())
+    monkeypatch.setattr(files, "_plain_stat", lambda p: observed(p.lstat(), "path"))
+    if change == "none":
+        assert read_file(path, (tmp_path,), 3) == b"abc"
+    else:
+        with pytest.raises(ValueError, match="source_changed"):
+            read_file(path, (tmp_path,), 3)
