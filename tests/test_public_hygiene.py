@@ -19,6 +19,21 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # Complete allowlist of files belonging to the public OSS core surface.
 PUBLIC_PYTHON_FILES = [
+    ROOT / "src/statement_fetch/archives/__init__.py",
+    ROOT / "src/statement_fetch/archives/acquisition.py",
+    ROOT / "src/statement_fetch/archives/delivery.py",
+    ROOT / "src/statement_fetch/archives/files.py",
+    ROOT / "src/statement_fetch/archives/journal.py",
+    ROOT / "src/statement_fetch/archives/models.py",
+    ROOT / "src/statement_fetch/archives/receipts.py",
+    ROOT / "src/statement_fetch/archives/reconciliation.py",
+    ROOT / "src/statement_fetch/paperpull/__init__.py",
+    ROOT / "src/statement_fetch/paperpull/adapter.py",
+    ROOT / "src/statement_fetch/paperpull/catalog.py",
+    ROOT / "src/statement_fetch/paperpull/cli.py",
+    ROOT / "src/statement_fetch/paperpull/discovery.py",
+    ROOT / "src/statement_fetch/paperpull/indexes.py",
+    ROOT / "src/statement_fetch/paperpull/progress.py",
     ROOT / "src/statement_fetch/__init__.py",
     ROOT / "src/statement_fetch/_agent_device.py",
     ROOT / "src/statement_fetch/_contracts.py",
@@ -59,6 +74,15 @@ PRIVATE_MODULES = frozenset({
 })
 
 PUBLIC_TEST_FILES = [
+    ROOT / "tests/test_archive_acquisition.py",
+    ROOT / "tests/test_archive_delivery.py",
+    ROOT / "tests/test_archive_files.py",
+    ROOT / "tests/test_archive_journal.py",
+    ROOT / "tests/test_archive_reconciliation.py",
+    ROOT / "tests/test_paperpull_cli.py",
+    ROOT / "tests/test_paperpull_discovery.py",
+    ROOT / "tests/test_paperpull_inventory.py",
+    ROOT / "tests/test_paperpull_qualification.py",
     ROOT / "tests/pdf_fixtures.py",
     ROOT / "tests/test_accounts_library_sink.py",
     ROOT / "tests/test_agent_device_host.py",

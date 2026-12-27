@@ -897,6 +897,9 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="command", required=True)
 
+    from .paperpull.cli import configure
+    configure(sub.add_parser("paperpull", help="Discover, validate and reconcile existing PaperPull archives."))
+
     ft = sub.add_parser("fetch", help="Fetch statements from an automated provider (e.g. example-bank).")
     ft.add_argument("provider", help="Provider id (see `statement-fetch providers`).")
     ft.add_argument("--pilot", action="store_true", help="Try one artifact type in the last requested month.")
@@ -1077,6 +1080,9 @@ def main(argv: list[str] | None = None) -> int:
         level_name="DEBUG" if getattr(args, "verbose", False) else None,
         default_level="WARNING",
     )
+    if args.command == "paperpull":
+        from .paperpull.cli import run
+        return run(args)
     if args.command == "doctor":
         try:
             host_cfg = _parse_host_opts(args)

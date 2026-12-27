@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.40.0] - 2026-12-27
+
+### Added
+
+- Discover and reconcile PaperPull archives through the paperpull command group. Offline compatibility covers 119 implementations and six discovery-only shells at PaperPull 0.82.0.
+- Validate PDF snapshots, retain historical versions and recover interrupted delivery to accounts-library 5.1 or later. Archive imports never mark portal synchronization.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: Compatible with 2.39.0. Stop reconciliation and keep the new private archive and journal intact. Earlier versions leave them unused.
+
 ## [2.39.0] - 2026-12-27
 
 ### Changed
