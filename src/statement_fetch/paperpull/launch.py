@@ -15,6 +15,7 @@ import re
 import stat
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 
 
@@ -462,3 +463,116 @@ def plan(
         str(config_path),
     )
     return argv, app_dir
+
+
+@dataclass(frozen=True)
+class Launch:
+    argv: tuple[str, ...]
+    app: Path
+    config: bytes = field(repr=False)
+    paths: tuple[Path, ...]
+    port: int
+    budget: int | None
+
+
+def _unique_config(items: list[tuple[str, object]]) -> dict[str, object]:
+    obj = dict(items)
+    if len(obj) != len(items):
+        raise LaunchError("ambiguous_config")
+    return obj
+
+
+def prepare_launch(
+    source: ArchiveSource, home: Path, mode: str, budget: int | None = None
+) -> Launch:
+    """Bind the exact validated configuration to one invocation and its locks."""
+    argv, app = plan(source, home, mode)
+    raw = _read_bounded(
+        Path(argv[-1]),
+        app,
+        limit=_MAX_CONFIG_BYTES,
+        missing_code="config_not_found",
+        unreadable_code="config_unreadable",
+    )
+    try:
+        config = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_config)
+        if not isinstance(config, dict):
+            raise LaunchError("invalid_config")
+        json.dumps(config, allow_nan=False)
+    except (ValueError, RecursionError):
+        raise LaunchError("invalid_config") from None
+    amazon = source.provider == "amazon"
+    pilot = "pilot_online" if amazon else "pilot_count"
+    requested = config.get(pilot, 5)
+    if type(requested) is not int or not 1 <= requested <= 5:
+        raise LaunchError("invalid_pilot_budget")
+    if budget is not None and (
+        type(budget) is not int or not 1 <= budget <= 5 or mode == "all"
+    ):
+        raise LaunchError("invalid_budget")
+    if mode == "pilot":
+        budget = requested if budget is None else budget
+        config[pilot] = budget
+    elif mode == "resume":
+        budget = 5 if budget is None else budget
+        flag = "--max-purchases" if amazon else "--max-docs"
+        argv = (*argv[:-2], flag, str(budget), *argv[-2:])
+    output = _resolve_output_dir(config.get("output_dir"), app_dir=app)
+    if not _same_dir(output, source.index.parent):
+        raise LaunchError("output_dir_mismatch")
+    profile = _resolve_output_dir(
+        config.get("profile_dir", source.provider + "-browser-profile"), app_dir=app
+    )
+    config.update(output_dir=str(output), profile_dir=str(profile))
+    paths = {output, profile}
+    for brand in (
+        "chromium",
+        "microsoftedge",
+        "googlechrome",
+        "brave",
+        "vivaldi",
+        "opera",
+    ):
+        other = profile.with_name(profile.name + "-" + brand)
+        _assert_no_links_in_existing_ancestors(other)
+        paths.add(other)
+
+    def documents(value: object) -> str:
+        if not isinstance(value, str) or not Path(value).is_absolute():
+            raise LaunchError("invalid_documents_dir")
+        path = _resolve_output_dir(value, app_dir=app)
+        if not any(path.is_relative_to(root.resolve()) for root in source.roots):
+            raise LaunchError("outside_approved_roots")
+        paths.add(path)
+        return str(path)
+
+    if config.get("documents_dir") not in (None, ""):
+        config["documents_dir"] = documents(config["documents_dir"])
+    if "account_documents_dirs" in config:
+        folders = config["account_documents_dirs"]
+        if not isinstance(folders, dict):
+            raise LaunchError("invalid_documents_dir")
+        config["account_documents_dirs"] = {
+            account: documents(path) for account, path in folders.items()
+        }
+    port = 0
+    endpoint = config.get("cdp_url", "")
+    if endpoint != "":
+        if not isinstance(endpoint, str):
+            raise LaunchError("invalid_cdp_url")
+        match = re.fullmatch(
+            r"http://(?:127\.0\.0\.1|localhost|\[::1\]):([1-9][0-9]{0,4})/?",
+            endpoint,
+            re.IGNORECASE,
+        )
+        if not match or int(match[1]) > 65535:
+            raise LaunchError("invalid_cdp_url")
+        port = int(match[1])
+    return Launch(
+        argv,
+        app,
+        json.dumps(config, allow_nan=False).encode(),
+        tuple(sorted(paths)),
+        port,
+        budget,
+    )

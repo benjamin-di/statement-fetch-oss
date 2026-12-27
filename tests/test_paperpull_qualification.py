@@ -675,3 +675,26 @@ def test_progress_only_to_indexed_transition_preserves_key_digest_identity(
     inv_dk = adapter.scan(source)
     map_dk = {c.raw_path: (c.record, c.component, c.account, c.disposition) for c in inv_dk.candidates}
     assert map_dk == map_prog
+
+
+def test_recorded_evidence_matches_advertised_capabilities():
+    from statement_fetch.paperpull.qualification import register
+    from statement_fetch.paperpull.launch import QUALIFIED
+
+    evidence = register()
+    assert set(evidence["providers"]) == set(CATALOG)
+    assert len(evidence["revision"].removeprefix("git:")) == 40
+    assert len(evidence["shared"].removeprefix("sha256:")) == 64
+    assert set(evidence["selectors"]) == set(QUALIFIED)
+    for slug, provider in CATALOG.items():
+        row = evidence["providers"][slug]
+        assert len(row["implementation"].removeprefix("sha256:")) == 64 and row["schema"] == provider.schema
+        assert row["archive"] == ("discovery_only" if provider.shell else "passed")
+        assert row["execution"] == ("passed" if slug in QUALIFIED else "unqualified")
+        if slug in QUALIFIED:
+            cases = evidence["selectors"][slug]
+            assert cases["all-default"] == 12
+            for mode in ("pilot", "resume"):
+                assert cases[f"{mode}-default"] == 5
+                for n in range(1, 6):
+                    assert cases[f"{mode}-{n}"] == n

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 import time
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -18,6 +19,7 @@ from .delivery import Destination, send
 from .files import fingerprint, read_file, resolve_file
 from .journal import Journal
 from .models import ArchiveSource, DocumentCandidate, Inventory
+from .pages import Manifest, advance
 from .receipts import export, rebuild
 
 __all__ = ["Report", "inspect", "rebuild", "reconcile"]
@@ -36,6 +38,8 @@ class Report:
     counts: Counter[str] = field(default_factory=Counter)
     reasons: Counter[str] = field(default_factory=Counter)
     selectors: set[str] = field(default_factory=set)
+    reconciliation: str = "not_started"
+    delivery: str = "not_started"
 
 
 def _inventory(
@@ -56,7 +60,10 @@ def _inventory(
     out.counts["records"] += inventory.records
     out.reasons.update(inventory.warnings)
     eligible = []
-    sid = source_key(source)
+    scopes: dict[str, set[str]] = {}
+    for item in inventory.candidates:
+        if item.record:
+            scopes.setdefault(item.record, set()).add(item.account)
     for item in inventory.candidates:
         if item.raw_path:
             out.counts["files"] += 1
@@ -65,11 +72,10 @@ def _inventory(
             if item.disposition != "reference":
                 out.reasons[item.reason or item.disposition] += 1
             continue
-        out.selectors.add(
-            sid
-            + ":"
-            + (key("account", sid, item.account) if item.account else "single")
-        )
+        if item.record and len(scopes[item.record]) > 1:
+            out.counts["review"] += 1
+            out.reasons["ambiguous_record_scope"] += 1
+            continue
         eligible.append(item)
     return eligible
 
@@ -91,7 +97,9 @@ def _observe(
     location = key(
         "location", sid, str(original), item.account, item.record, item.component
     )
-    hint = key("hint", fingerprint(original), str(item.size), str(item.pages), POLICY)
+    hint = key(
+        "hint-v2", fingerprint(original), str(item.size), str(item.pages), POLICY
+    )
     previous = j.db.execute(
         """SELECT v.*,o.hint FROM observations o JOIN versions v USING(version)
         WHERE o.sid=? AND location=? ORDER BY scan DESC LIMIT 1""",
@@ -126,7 +134,11 @@ def _observe(
             return False
         with acquire(source, item, folder) as snap:
             if hint != key(
-                "hint", fingerprint(original), str(item.size), str(item.pages), POLICY
+                "hint-v2",
+                fingerprint(original),
+                str(item.size),
+                str(item.pages),
+                POLICY,
             ):
                 raise ValueError("source_changed")
             version = snap.version
@@ -169,9 +181,15 @@ def _observe(
 
 
 def _deliver(
-    j: Journal, source: ArchiveSource, dest: Destination, out: Report, limit: int
+    j: Journal,
+    source: ArchiveSource,
+    dest: Destination,
+    out: Report,
+    limit: int,
+    retry_held: bool,
 ) -> None:
-    for row in j.pending(source, dest.id)[:limit]:
+    pending = j.pending(source, dest.id)
+    for row in [r for r in pending if retry_held or not r["hold_reason"]][:limit]:
         try:
             if row["policy"] != POLICY:
                 raise ValueError("revalidation_required")
@@ -184,6 +202,11 @@ def _deliver(
             code = reason(exc)
             out.reasons[code] += 1
             with j.db:
+                if code in ("delivery_conflict", "legacy_delivery_unresolved"):
+                    j.db.execute(
+                        "INSERT OR REPLACE INTO delivery_holds VALUES(?,?,?)",
+                        (row["version"], dest.id, code),
+                    )
                 j.db.execute(
                     "UPDATE deliveries SET updated=? WHERE version=? AND destination=?",
                     (time.time_ns(), row["version"], dest.id),
@@ -193,10 +216,15 @@ def _deliver(
                 "missing_file",
                 "upload_size_limit",
                 "delivery_conflict",
+                "legacy_delivery_unresolved",
                 "revalidation_required",
             }:
                 break
-    out.counts["pending_delivery"] = len(j.pending(source, dest.id))
+    pending = j.pending(source, dest.id)
+    out.counts["held"] = sum(bool(r["hold_reason"]) for r in pending)
+    if out.counts["held"]:
+        out.reasons["delivery_held"] += out.counts["held"]
+    out.counts["pending_delivery"] = len(pending)
     if out.counts["pending_delivery"]:
         out.reasons["pending_delivery"] += 1
 
@@ -210,6 +238,57 @@ def check_root(root: Path, source: ArchiveSource) -> None:
         raise ValueError("state_source_overlap")
 
 
+def _full_scope(source: ArchiveSource, local: bool, target: str) -> str:
+    return key(
+        POLICY,
+        str(local),
+        target,
+        str(source.index),
+        repr(source.roots),
+        repr(source.path_maps),
+    )
+
+
+def _full_pass(
+    j: Journal,
+    source: ArchiveSource,
+    reader: Callable[[ArchiveSource], Inventory],
+    folder: Path,
+    scan: int,
+    local: bool,
+    target: str,
+    limit: int,
+    out: Report,
+) -> None:
+    sid = source_key(source)
+    def stamp(item: DocumentCandidate, body: str) -> str:
+        try:
+            hint = fingerprint(resolve_file(source, item.raw_path))
+        except (OSError, ValueError) as exc:
+            hint = reason(exc)
+        return key(body, hint)
+
+    def inventory() -> Manifest:
+        report = Report()
+        items = _inventory(source, reader, report)
+        out.counts.update({k: v - out.counts[k] for k, v in report.counts.items()})
+        out.reasons |= report.reasons
+        manifest = {}
+        for item in items:
+            body = json.dumps(asdict(item), separators=(",", ":"))
+            ident = key(sid, item.record, item.component, item.raw_path, item.account)
+            manifest[ident] = (stamp(item, body), body)
+        return manifest
+
+    def perform(body: str) -> str:
+        item = DocumentCandidate(**json.loads(body))
+        before = stamp(item, body)
+        _observe(j, source, item, folder, scan, local, target, True, out, True)
+        return before
+
+    advance(j.db, sid, "upstream", _full_scope(source, local, target), limit, inventory, perform, out)
+
+
 def reconcile(
     source: ArchiveSource,
     reader: Callable[[ArchiveSource], Inventory],
@@ -221,6 +300,7 @@ def reconcile(
     full: bool = False,
     dry_run: bool = False,
     resume_upload: bool = True,
+    retry_held: bool = False,
     before_scan: Callable[[], str | None] | None = None,
 ) -> Report:
     out = Report()
@@ -233,6 +313,16 @@ def reconcile(
                 try:
                     with acquire(source, item, Path(temp)) as snap:
                         out.counts["eligible"] += 1
+                        if snap.verified_account:
+                            out.selectors.add(
+                                f"v2:{source_key(source)}:{snap.account_ref}"
+                            )
+                            out.counts["verified_account"] += 1
+                        else:
+                            out.counts["private_review_required"] += 1
+                            out.counts[
+                                "label_only" if item.account else "no_account_proof"
+                            ] += 1
                         out.counts["restricted"] += int(snap.restricted)
                 except (OSError, ValueError) as exc:
                     out.reasons[reason(exc)] += 1
@@ -242,8 +332,12 @@ def reconcile(
     check_root(root, source)
     sid = source_key(source)
     with Journal(root) as j, j.lock(source) as folder:
-        saved = j.db.execute("SELECT * FROM sources WHERE sid=?", (sid,)).fetchone()
+        saved = j.db.execute(
+            "SELECT * FROM archive_sources WHERE sid=?", (sid,)
+        ).fetchone()
         if saved:
+            if saved["provider"] != source.provider:
+                raise ValueError("source_provider_changed")
             local = local or bool(saved["local"])
             if saved["destination"] and (resume_upload or destination):
                 destination = destination or Destination.from_env()
@@ -254,53 +348,78 @@ def reconcile(
         target = destination.id if destination else ""
         with j.db:
             j.db.execute(
-                """INSERT INTO sources VALUES(?,?,?,?) ON CONFLICT(sid) DO UPDATE SET
+                """INSERT INTO archive_sources VALUES(?,?,?,?) ON CONFLICT(sid) DO UPDATE SET
                 local=max(local,excluded.local),destination=CASE WHEN destination='' THEN excluded.destination
                 ELSE destination END""",
                 (sid, source.provider, target, int(local)),
             )
-            scan = j.db.execute(
-                "INSERT INTO scans(sid,started) VALUES(?,?)", (sid, int(time.time()))
-            ).lastrowid
-            assert scan is not None
+            previous = (
+                j.db.execute(
+                    """SELECT scan FROM full_scans JOIN verification_runs USING(sid)
+                JOIN verification_context USING(sid,kind)
+                WHERE sid=? AND kind='upstream' AND scope=? AND (finished IS NULL OR remaining>0)""",
+                    (sid, _full_scope(source, local, target)),
+                ).fetchone()
+                if full
+                else None
+            )
+            if previous:
+                scan = int(previous[0])
+            else:
+                inserted = j.db.execute(
+                    "INSERT INTO scans(sid,started) VALUES(?,?)",
+                    (sid, int(time.time())),
+                ).lastrowid
+                assert inserted is not None
+                scan = inserted
+                if full:
+                    j.db.execute(
+                        "INSERT OR REPLACE INTO full_scans VALUES(?,?)", (sid, scan)
+                    )
         # A producer runs once under the writer lock, after destination checks.
         # Incomplete collection can still yield valid files, never a complete scan.
         if before_scan is not None:
             issue = before_scan()
             if issue:
                 out.reasons[issue] += 1
-        items = _inventory(source, reader, out)
-        cursor = j.db.execute(
-            "SELECT next_item FROM cursors WHERE sid=?", (sid,)
-        ).fetchone()
-        start = cursor[0] % len(items) if cursor and items else 0
-        used = 0
-        next_item = 0
-        for offset in range(len(items)):
-            pos = (offset + start) % len(items)
-            item = items[pos]
-            if used < limit:
-                next_item = pos + 1
-            try:
-                used += int(
-                    _observe(
-                        j,
-                        source,
-                        item,
-                        folder,
-                        scan,
-                        local,
-                        target,
-                        full,
-                        out,
-                        used < limit,
+        prior = out.reasons.copy()
+        if full:
+            _full_pass(j, source, reader, folder, scan, local, target, limit, out)
+        else:
+            items = _inventory(source, reader, out)
+            cursor = j.db.execute(
+                "SELECT next_item FROM cursors WHERE sid=?", (sid,)
+            ).fetchone()
+            start = cursor[0] % len(items) if cursor and items else 0
+            used = 0
+            next_item = 0
+            for offset in range(len(items)):
+                pos = (offset + start) % len(items)
+                item = items[pos]
+                if used < limit:
+                    next_item = pos + 1
+                try:
+                    used += int(
+                        _observe(
+                            j,
+                            source,
+                            item,
+                            folder,
+                            scan,
+                            local,
+                            target,
+                            full,
+                            out,
+                            used < limit,
+                        )
                     )
+                except (OSError, ValueError) as exc:
+                    used += 1
+                    out.reasons[reason(exc)] += 1
+            with j.db:
+                j.db.execute(
+                    "INSERT OR REPLACE INTO cursors VALUES(?,?)", (sid, next_item)
                 )
-            except (OSError, ValueError) as exc:
-                used += 1
-                out.reasons[reason(exc)] += 1
-        with j.db:
-            j.db.execute("INSERT OR REPLACE INTO cursors VALUES(?,?)", (sid, next_item))
         export(j, sid)
         if not out.reasons:
             out.counts["removed"] = j.db.execute(
@@ -312,10 +431,17 @@ def reconcile(
         with j.db:
             j.db.execute(
                 "UPDATE scans SET finished=?,complete=? WHERE id=?",
-                (int(time.time()), int(not out.reasons), scan),
+                (
+                    int(time.time()),
+                    int(not out.reasons),
+                    scan,
+                ),
             )
+        out.reconciliation = "complete" if out.reasons == prior else "partial"
+        out.delivery = "local_only"
         if destination:
-            _deliver(j, source, destination, out, limit)
+            _deliver(j, source, destination, out, limit, retry_held)
+            out.delivery = "pending" if out.counts["pending_delivery"] else "complete"
     return out
 
 
@@ -334,13 +460,29 @@ def inspect(
     conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
-        for src in conn.execute("SELECT * FROM sources"):
+        schema = conn.execute("PRAGMA user_version").fetchone()[0]
+        if schema not in (1, 2):
+            raise ValueError("unknown_journal_version")
+        if schema == 1:
+            out.reasons["migration_required"] += 1
+        for src in conn.execute(
+            "SELECT * FROM sources" if schema == 1 else "SELECT * FROM archive_sources"
+        ):
             sid = src["sid"]
             if (sids is not None and sid not in sids) or (
                 provider and src["provider"] != provider
             ):
                 continue
             out.counts["sources"] += 1
+            if schema == 2:
+                held = conn.execute(
+                    """SELECT count(*) FROM delivery_holds h
+                       JOIN versions v USING(version) WHERE v.sid=?""",
+                    (sid,),
+                ).fetchone()[0]
+                if held:
+                    out.counts["held"] += held
+                    out.reasons["delivery_held"] += held
             last = conn.execute(
                 "SELECT max(finished) FROM scans WHERE sid=? AND complete=1", (sid,)
             ).fetchone()[0]

@@ -10,17 +10,15 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
-from .._contracts import EXIT_ERROR, EXIT_OK, EXIT_PARTIAL, EXIT_USAGE
+from .._contracts import EXIT_OK, EXIT_PARTIAL, EXIT_USAGE
 from ..archives.acquisition import key, source_key
 from ..archives.delivery import Destination
-from ..archives.journal import Journal
+from ..archives.recovery import assess
 from ..archives.models import ArchiveSource
 from ..archives.reconciliation import (
     Report,
     check_root,
-    inspect,
     reason,
-    rebuild,
     reconcile,
 )
 from .adapter import scan
@@ -28,6 +26,19 @@ from .catalog import CATALOG, UPSTREAM_VERSION
 from .discovery import discover, load_sources
 
 _ACTIONS = {
+    "qualification_stale": "Restore the qualified upstream version and code or use offline archive import.",
+    "receipt_integrity": "Keep the affected batch and restore it from backup before retrying.",
+    "orphan_pdf": "Preserve unmatched originals and restore missing receipts or the matching journal.",
+    "receipt_missing": "Restore matching receipt batches from backup.",
+    "interrupted_publication": "Preserve all snapshots and check the proposed recovery with verify --rebuild --dry-run.",
+    "untracked_source": "Locate the matching private source configuration or backup.",
+    "delivery_held": "After resolving identity conflicts, use reconcile --retry-held for that source.",
+    "persistent_source_required": "Use --config with a stable source identifier for delivery.",
+    "ambiguous_record_scope": "Resolve conflicting accounts for one record before importing it.",
+    "unknown_journal_version": "Use the matching archive reader. Keep all journal files and receipts.",
+    "migration_required": "Back up the complete private archive before the first v2 write.",
+    "legacy_delivery_unresolved": "Restore the original source and reconcile it to confirm this delivery.",
+    "delivery_conflict": "Keep the pending copy and resolve the historical identity before retrying.",
     "execution_disabled": "Enable trusted external execution explicitly before running.",
     "installation_required": "Set STATEMENT_FETCH_PAPERPULL_HOME to the trusted checkout.",
     "execution_config_required": "Select a private sources TOML with --config.",
@@ -39,7 +50,7 @@ _ACTIONS = {
     "invalid_timeout": "Set --timeout to 1 through 3600 seconds.",
     "cancelled": "Review saved files before resuming the interrupted run.",
     "source_busy": "Wait for the other writer to finish before retrying.",
-    "work_limit": "Run reconcile again to continue the batch.",
+    "work_limit": "Repeat the same command to continue the batch.",
     "missing_file": "Check the mount or add an explicit path map, then reconcile.",
     "index_not_found": "Restore the index or check the configured profile.",
     "archive_integrity": "Preserve the damaged copy and restore from a verified backup.",
@@ -121,6 +132,12 @@ def configure(parser: argparse.ArgumentParser) -> None:
         dest="mode",
         help="Confirm and download all in-scope documents for this profile without prompting.",
     )
+    run_parser.add_argument(
+        "--budget",
+        type=int,
+        choices=range(1, 6),
+        help="Upstream documents or orders per pilot or resume, 1 through 5.",
+    )
     run_parser.set_defaults(mode="pilot", root=None, source=None)
     run_parser.add_argument(
         "--timeout", type=int, default=900, help="Provider runtime in seconds (1–3600)."
@@ -180,7 +197,24 @@ def configure(parser: argparse.ArgumentParser) -> None:
             p.add_argument(
                 "--full", action="store_true", help="Read all source bytes again."
             )
+        if name == "reconcile":
+            p.add_argument(
+                "--retry-held",
+                action="store_true",
+                help="Retry held deliveries after resolving historical identity conflicts.",
+            )
         if name == "verify":
+            p.add_argument(
+                "--limit",
+                type=int,
+                default=1000,
+                help="Maximum local files per verification page. Rebuild assesses every batch.",
+            )
+            p.add_argument(
+                "--dry-run",
+                action="store_true",
+                help="Assess recovery without writing or taking a writer lock.",
+            )
             p.add_argument(
                 "--rebuild",
                 action="store_true",
@@ -242,8 +276,16 @@ def _run(args: argparse.Namespace, result: dict[str, Any]) -> Report:
         raise ValueError("source_not_found")
     out = Report()
     if op == "list" and not inputs and not args.source:
+        from .qualification import register
+
+        evidence = register()
+        result["upstream_revision"] = evidence["revision"]
         result["providers"] = {
-            slug: asdict(entry)
+            slug: {
+                **asdict(entry),
+                "archive": evidence["providers"][slug]["archive"],
+                "execution": evidence["providers"][slug]["execution"],
+            }
             for slug, entry in CATALOG.items()
             if not args.provider or args.provider == slug
         }
@@ -257,23 +299,39 @@ def _run(args: argparse.Namespace, result: dict[str, Any]) -> Report:
             or Path.home() / ".local" / "state" / "statement-fetch" / "paperpull"
         )
     )
+    if op == "verify":
+        if args.dry_run and not args.rebuild:
+            raise ValueError("rebuild_required")
+        if args.rebuild and not args.dry_run:
+            for source in inputs:
+                check_root(state, source)
+        return assess(
+            state,
+            sources,
+            rebuild=args.rebuild,
+            limit=args.limit,
+            dry=args.dry_run,
+            sid=args.source if not inputs and args.source else "",
+            provider=args.provider or "",
+            include_unknown=not (inputs and (args.source or args.provider)),
+        )
     if saved:
         sids = (
             {source_key(s) for s in sources}
             if inputs
             else ({args.source} if args.source else None)
         )
-        out = inspect(
-            state, verify=op == "verify", sids=sids, provider=args.provider or ""
-        )
+        from ..archives.health import status
+
+        out, result["sources"] = status(state, sids=sids, provider=args.provider or "")
         if not out.counts["sources"]:
             raise ValueError("source_not_found")
-        if out.counts["pending_delivery"]:
-            out.reasons["pending_delivery"] += 1
         return out
     if not sources:
         raise ValueError("source_required")
     dry = op == "doctor" or getattr(args, "dry_run", False)
+    if args.root and getattr(args, "upload", False):
+        raise ValueError("persistent_source_required")
     if op == "import" and not (archive or args.upload or dry):
         raise ValueError("destination_required")
     dest = (
@@ -305,6 +363,8 @@ def _run(args: argparse.Namespace, result: dict[str, Any]) -> Report:
                 dest,
                 args.limit,
                 execution,
+                budget=args.budget,
+                upload=args.upload,
             )
         else:
             report = _offline(args, source, state, archive, dest, dry)
@@ -326,26 +386,19 @@ def _offline(
 ) -> Report:
     report = Report()
     op = args.operation
-    sid = source_key(source)
     try:
-        if op == "verify":
-            with Journal(state) as j, j.lock(source):
-                report.counts["rebuilt"] = rebuild(j, source)
-            verified = inspect(state, verify=True, sids={sid})
-            report.counts["verified"] = verified.counts["verified"]
-            report.reasons.update(verified.reasons)
-        else:
-            report = reconcile(
-                source,
-                scan,
-                state,
-                local=bool(archive),
-                destination=dest,
-                limit=args.limit,
-                full=getattr(args, "full", False),
-                dry_run=dry,
-                resume_upload=op == "reconcile",
-            )
+        report = reconcile(
+            source,
+            scan,
+            state,
+            local=bool(archive),
+            destination=dest,
+            limit=args.limit,
+            full=getattr(args, "full", False),
+            dry_run=dry,
+            resume_upload=op == "reconcile",
+            retry_held=getattr(args, "retry_held", False),
+        )
     except (OSError, ValueError, sqlite3.Error) as exc:
         report.reasons[reason(exc)] += 1
     return report
@@ -353,7 +406,7 @@ def _offline(
 
 def run(args: argparse.Namespace) -> int:
     result: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "command": "paperpull",
         "operation": args.operation,
         "upstream": UPSTREAM_VERSION,
@@ -368,7 +421,7 @@ def run(args: argparse.Namespace) -> int:
             rc = 130
     except (ValueError, OSError, sqlite3.Error) as exc:
         out.reasons[reason(exc)] += 1
-        rc = EXIT_USAGE if isinstance(exc, ValueError) else EXIT_ERROR
+        rc = EXIT_USAGE if isinstance(exc, ValueError) else EXIT_PARTIAL
     except KeyboardInterrupt:
         out.reasons["cancelled"] += 1
         rc = 130
@@ -392,6 +445,21 @@ def run(args: argparse.Namespace) -> int:
         if "execution" in result:
             info = result["execution"]
             print(f"Provider {info['mode']}  {info.get('status', 'not started')}")
+            if "destinations" in info:
+                scope = info["destinations"]
+                print(f"Upstream budget  {info['budget'] or 'all'} {info['unit']}")
+                print(
+                    f"Archive limit  {info['archive_limit']} per stage, including existing files"
+                )
+                print(
+                    f"Local  {scope['local']}  Upload  {scope['upload']}  Pending  {scope['pending']}"
+                )
+                print(
+                    f"Process  {info['process']}  Listing  {info['listing']}  Remaining  unknown"
+                )
+                print(
+                    f"Reconciliation  {info['reconciliation']}  Delivery  {info['delivery']}"
+                )
         for slug, entry in result.get("providers", {}).items():
             print(slug, entry["schema"], entry["maturity"], entry["name"], sep="  ")
         for entry in result["sources"]:

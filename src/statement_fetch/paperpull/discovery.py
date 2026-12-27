@@ -28,6 +28,7 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 _ALLOWED_SOURCE_KEYS = frozenset({
     "id",
+    "persistent_id",
     "type",
     "provider",
     "profile",
@@ -247,6 +248,9 @@ def _derive_alias(slug: str, profile: str) -> str:
 
 
 def _validate_sources(sources: Sequence[ArchiveSource]) -> list[ArchiveSource]:
+    from statement_fetch.archives.acquisition import source_key
+
+    seen_keys: set[str] = set()
     seen_ids: set[str] = set()
     seen_selectors: set[tuple[str, str]] = set()
     seen_indexes: set[Path] = set()
@@ -259,6 +263,9 @@ def _validate_sources(sources: Sequence[ArchiveSource]) -> list[ArchiveSource]:
             raise DiscoveryError("duplicate_source_id")
         seen_ids.add(src.id)
 
+        if source_key(src) in seen_keys:
+            raise DiscoveryError("duplicate_source_id")
+        seen_keys.add(source_key(src))
         selector = (src.provider, src.profile)
         if selector in seen_selectors:
             raise DiscoveryError("duplicate_selector")
@@ -615,6 +622,9 @@ def load_sources(config: Path) -> list[ArchiveSource]:
         provider = CATALOG[provider_slug]
         profile = _validate_profile(item.get("profile", "default"))
 
+        persistent = item.get("persistent_id", "")
+        if not isinstance(persistent, str) or (persistent and not re.fullmatch(r"[a-f0-9]{64}", persistent)):
+            raise DiscoveryError("invalid_persistent_id")
         raw_index_root = item.get("index_root")
         raw_index = item.get("index")
         if raw_index_root is None and raw_index is None:
@@ -679,6 +689,7 @@ def load_sources(config: Path) -> list[ArchiveSource]:
                 index=index_path,
                 roots=approved_roots,
                 path_maps=path_maps,
+                persistent_id=persistent,
             )
         )
 

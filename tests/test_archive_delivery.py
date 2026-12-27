@@ -19,6 +19,28 @@ def test_archive_route_and_strict_acknowledgement():
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
             calls.append(self.path)
+            if self.path == "/internal/ingest/archive/v2/receipt":
+                envelope = json.loads(body)
+                assert "artifacts" not in envelope and "coverage" not in envelope
+                assert envelope["schema_version"] == "archive-v2"
+                assert envelope["identity_strength"] == "weak"
+                assert envelope["evidence"] == "none"
+                assert envelope["legacy"] is None
+                response = {
+                    k: envelope[k]
+                    for k in (
+                        "schema_version",
+                        "delivery_id",
+                        "actor",
+                        "ledger_id",
+                        "sha256",
+                    )
+                }
+                response.update(disposition="absent")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(response).encode())
+                return
             msg = BytesParser(policy=policy.default).parsebytes(
                 f"Content-Type: {self.headers['Content-Type']}\n\n".encode() + body
             )
@@ -26,7 +48,10 @@ def test_archive_route_and_strict_acknowledgement():
             assert file.get_payload(decode=True) == DEMO_PDF
             envelope = json.loads(field.get_payload(decode=True))
             assert "artifacts" not in envelope and "coverage" not in envelope
-            assert envelope["schema_version"] == "archive-v1"
+            assert envelope["schema_version"] == "archive-v2"
+            assert envelope["identity_strength"] == "weak"
+            assert envelope["evidence"] == "none"
+            assert envelope["legacy"] is None
             response = {
                 k: envelope[k]
                 for k in (
@@ -75,7 +100,10 @@ def test_archive_route_and_strict_acknowledgement():
                 result[field] = "wrong"
                 with pytest.raises(ValueError, match="acknowledgement"):
                     send(dest, "chase", row, DEMO_PDF)
-            assert calls == ["/internal/ingest/archive/v1"] * 7
+            assert calls == [
+                "/internal/ingest/archive/v2/receipt",
+                "/internal/ingest/archive/v2",
+            ] * 7
         finally:
             server.shutdown()
             thread.join()

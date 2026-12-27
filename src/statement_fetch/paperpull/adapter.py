@@ -73,6 +73,7 @@ class _DraftCandidate:
     reason: str
     from_csv: bool = True
     progress_key: str = ""
+    reported_account_id: str = ""
 
 
 def _safe_error_code(exc: Exception, fallback: str) -> str:
@@ -545,8 +546,19 @@ def scan(
 
         draft_account = "" if reason == "conflicting_account" else account
         draft_progress_key = matched.key if (matched is not None and not matched_ambiguous) else ""
+        claimed = ""
+        if (
+            source.provider == "ibkr"
+            and matched is not None
+            and row.get(DOCUMENT_KEY_COLUMN, "").strip() == matched.key_digest
+            and _progress_is_eligible(matched) == (True, False)
+            and matched.account == draft_account
+            and disposition == "eligible"
+        ):
+            claimed = matched.account_id
         drafts.append(
             _DraftCandidate(
+                reported_account_id=claimed,
                 record=record_id,
                 component="primary",
                 raw_path=raw_path,
@@ -876,6 +888,7 @@ def scan(
                 component=component,
                 raw_path=d.raw_path,
                 account=cand_account,
+                reported_account_id=d.reported_account_id if disp == "eligible" else "",
                 size=d.size,
                 pages=d.pages,
                 disposition=disp,

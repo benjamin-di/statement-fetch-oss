@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import sqlite3
 import stat
 import sys
 import time
+from collections import Counter
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -19,9 +21,10 @@ from .._staging import open_private_exclusive, publish_exclusive_file
 from .acquisition import POLICY, Snapshot, source_key
 from .files import read_file
 from .models import ArchiveSource
+from .pages import SCHEMA
 
 _SCHEMA = """
-CREATE TABLE IF NOT EXISTS sources(
+CREATE TABLE IF NOT EXISTS archive_sources(
   sid TEXT PRIMARY KEY, provider TEXT NOT NULL, destination TEXT NOT NULL, local INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS cursors(sid TEXT PRIMARY KEY, next_item INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS scans(
@@ -32,6 +35,7 @@ CREATE TABLE IF NOT EXISTS versions(
   account_ref TEXT NOT NULL, digest TEXT NOT NULL, size INTEGER NOT NULL, restricted INTEGER NOT NULL,
   policy TEXT NOT NULL, local INTEGER NOT NULL, first_scan INTEGER NOT NULL, staged TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS versions_source ON versions(sid,component_id);
+CREATE INDEX IF NOT EXISTS interrupted ON versions(sid) WHERE staged<>'';
 CREATE TABLE IF NOT EXISTS observations(
   sid TEXT NOT NULL, location TEXT NOT NULL, version TEXT NOT NULL REFERENCES versions(version),
   scan INTEGER NOT NULL, hint TEXT NOT NULL, PRIMARY KEY(sid,location,version));
@@ -43,7 +47,17 @@ CREATE INDEX IF NOT EXISTS export_queue ON metadata(exported,version);
 CREATE TABLE IF NOT EXISTS deliveries(
   version TEXT NOT NULL REFERENCES versions(version), destination TEXT NOT NULL, status TEXT NOT NULL,
   updated INTEGER NOT NULL, PRIMARY KEY(version,destination));
-PRAGMA user_version=1;
+CREATE TABLE IF NOT EXISTS identities(
+  version TEXT PRIMARY KEY REFERENCES versions(version), wire_version INTEGER NOT NULL,
+  evidence TEXT NOT NULL, legacy TEXT);
+CREATE TABLE IF NOT EXISTS legacy_links(
+  original TEXT PRIMARY KEY REFERENCES versions(version),
+  current TEXT UNIQUE NOT NULL REFERENCES versions(version));
+CREATE TABLE IF NOT EXISTS delivery_holds(
+  version TEXT NOT NULL, destination TEXT NOT NULL, reason TEXT NOT NULL,
+  PRIMARY KEY(version,destination),
+  FOREIGN KEY(version,destination) REFERENCES deliveries(version,destination));
+PRAGMA user_version=2;
 """
 
 
@@ -97,9 +111,46 @@ def exclusive_lock(lock: Path) -> Iterator[None]:
         os.close(fd)
 
 
+def _initialize(conn: sqlite3.Connection, path: Path) -> None:
+    # Stage a consistent standalone v1 backup before atomically switching
+    # schemas. Existing PDF names, v1 envelopes and acknowledgements stay put.
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (0, 1, 2):
+            raise ValueError("unknown_journal_version")
+        if version == 1:
+            backup = path.with_name("archive-v1.backup.sqlite3")
+            if backup.exists():
+                # Interrupted upgrades must never replace the first backup.
+                backup = path.with_name(f"archive-v1-{time.time_ns()}.backup.sqlite3")
+            with open_private_exclusive(backup):
+                pass
+            with (
+                closing(
+                    sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+                ) as reader,
+                closing(sqlite3.connect(backup)) as staged,
+            ):
+                reader.backup(staged)
+                if staged.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise ValueError("invalid_journal_backup")
+            _sync_dir(path.parent)
+            # v1 status/verify do not check user_version. Retiring that
+            # table name also prevents an old reader reporting false health.
+            conn.execute("ALTER TABLE sources RENAME TO archive_sources")
+        for statement in (_SCHEMA + SCHEMA).split(";"):
+            if statement.strip():
+                conn.execute(statement)
+        if version == 1:
+            conn.execute("""INSERT INTO identities SELECT version,1,
+                CASE WHEN account_ref='' THEN 'none' ELSE 'label' END,NULL FROM versions""")
+
+
 class Journal:
     def __init__(self, root: Path):
         self.root = root.absolute()
+        self._retained: dict[str, set[str] | None] = {}
         private_directory(self.root)
         db = self.root / "archive.sqlite3"
         try:
@@ -112,11 +163,9 @@ class Journal:
         self.db = sqlite3.connect(db, timeout=5)
         self.db.row_factory = sqlite3.Row
         try:
-            if self.db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
-                raise ValueError("unknown_journal_version")
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.execute("PRAGMA synchronous=FULL")
-            self.db.executescript(_SCHEMA)
+            _initialize(self.db, db)
         except BaseException:
             self.db.close()
             raise
@@ -128,16 +177,18 @@ class Journal:
         self.db.close()
 
     @contextmanager
-    def lock(self, source: ArchiveSource) -> Iterator[Path]:
+    def lock(self, source: ArchiveSource, *, recover: bool = True) -> Iterator[Path]:
         sid = source_key(source)
         folder = self.root / sid
         private_directory(folder)
         lock = folder / "writer.lock"
         with exclusive_lock(lock):
-            self._recover(sid)
+            self._retained.pop(sid, None)
+            if recover:
+                self._recover(sid)
             yield folder
 
-    def _recover(self, sid: str) -> None:
+    def _recover(self, sid: str, *, errors: Counter[str] | None = None) -> None:
         for row in self.db.execute(
             "SELECT * FROM versions WHERE sid=? AND staged<>''", (sid,)
         ).fetchall():
@@ -145,24 +196,57 @@ class Journal:
                 raise ValueError("invalid_snapshot_reference")
             tmp = self.root / sid / row["staged"]
             dest = self.location(row)
-            if tmp.exists() and not dest.exists():
-                self._check(tmp, row)
-                publish_exclusive_file(tmp, dest)
-                _sync_dir(dest.parent)
-            # Never overwrite a conflicting published file. It is checked by
-            # verification and before every delivery, independently of this lock.
+            try:
+                if not dest.exists():
+                    self._check(tmp, row)
+                    publish_exclusive_file(tmp, dest)
+                    _sync_dir(dest.parent)
+                self._check(dest, row)
+                if tmp.exists():
+                    self._check(tmp, row)
+            except (ValueError, OSError):
+                if errors is None:
+                    raise
+                errors["publication_conflict"] += 1
+                continue
             tmp.unlink(missing_ok=True)
             self._published(row["version"])
-        # A crash between ACK and cleanup may leave a redundant temporary copy.
-        for row in self.db.execute(
-            """SELECT * FROM versions v WHERE sid=? AND local=0
-               AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.version=v.version AND d.status='pending')""",
-            (sid,),
-        ):
-            self.location(row).unlink(missing_ok=True)
-        for orphan in (self.root / sid).glob(".snapshot-*.pdf"):
-            if re.fullmatch(r"\.snapshot-[a-f0-9]{32}\.pdf", orphan.name):
-                orphan.unlink(missing_ok=True)
+        # A restored journal can predate a subsequent local retention.
+        # Never replay an old ACK as permission to delete a surviving PDF.
+        # Verification inventories leftover snapshots for explicit recovery.
+
+    def _receipt_versions(self, folder: Path) -> set[str] | None:
+        from .receipts import read_batch
+
+        try:
+            return {
+                r["version"]
+                for batch in folder.iterdir()
+                if batch.name.startswith("receipts-") and batch.suffix == ".json"
+                for r in read_batch(batch, folder.name)
+            }
+        except (ValueError, OSError, RecursionError):
+            return None
+
+    def _release(self, row: sqlite3.Row) -> None:
+        path = self.location(row)
+        if not path.exists():
+            return
+        # Even a freshly resolved pending delivery may come from an older
+        # backup. Preserve independent local evidence until a rebuild.
+        # Read batches once per locked source, even for a long upload queue.
+        sid = row["sid"]
+        if sid not in self._retained:
+            self._retained[sid] = self._receipt_versions(path.parent)
+        retained = self._retained[sid]
+        if retained is None or row["version"] in retained:
+            return
+        if self.db.execute(
+            "SELECT local FROM versions WHERE version=?", (row["version"],)
+        ).fetchone()[0]:
+            return
+        self._check(path, row)
+        path.unlink()
 
     def _published(self, version: str) -> None:
         with self.db:
@@ -224,6 +308,31 @@ class Journal:
                 "INSERT OR IGNORE INTO metadata VALUES(?,?,?,0)",
                 (snap.version, display_name, int(strong)),
             )
+            # Freeze the proof on first custody, including across retries
+            # where upstream has since renamed an account.
+            self.db.execute(
+                "INSERT OR IGNORE INTO identities VALUES(?,2,?,?)",
+                (snap.version, snap.evidence, snap.legacy),
+            )
+            if snap.legacy and strong:
+                proof = json.loads(snap.legacy)
+                # Never join siblings on bytes alone. Keep both snapshots
+                # recoverable until the receiver confirms the delivery.
+                self.db.execute(
+                    """INSERT OR IGNORE INTO legacy_links
+                       SELECT v.version,? FROM versions v JOIN identities i USING(version)
+                       JOIN metadata m USING(version)
+                       WHERE v.sid=? AND v.digest=? AND v.record_id=? AND v.component_id=?
+                         AND v.account_ref=? AND i.wire_version=1 AND m.strong=1""",
+                    (
+                        snap.version,
+                        sid,
+                        snap.digest,
+                        proof["record_id"],
+                        proof["component_id"],
+                        proof["account_ref"],
+                    ),
+                )
             if destination:
                 self.db.execute(
                     "INSERT OR IGNORE INTO deliveries VALUES(?,?,'pending',?)",
@@ -256,8 +365,15 @@ class Journal:
 
     def pending(self, source: ArchiveSource, destination: str) -> list[sqlite3.Row]:
         return self.db.execute(
-            """SELECT v.* FROM deliveries d JOIN versions v USING(version)
-               WHERE v.sid=? AND d.destination=? AND d.status='pending' ORDER BY d.updated,v.rowid""",
+            """SELECT v.*,m.strong,i.wire_version,i.evidence,i.legacy,h.reason AS hold_reason
+               FROM deliveries d JOIN versions v USING(version)
+               JOIN metadata m USING(version) JOIN identities i USING(version)
+               LEFT JOIN delivery_holds h ON h.version=d.version AND h.destination=d.destination
+               WHERE v.sid=? AND d.destination=? AND d.status='pending'
+               AND NOT EXISTS (SELECT 1 FROM legacy_links l JOIN deliveries newer
+                   ON newer.version=l.current WHERE l.original=v.version
+                   AND newer.destination=d.destination AND newer.status='pending')
+               ORDER BY d.updated,v.rowid""",
             (source_key(source), destination),
         ).fetchall()
 
@@ -277,5 +393,25 @@ class Journal:
             )
             if result.rowcount != 1:
                 raise ValueError("unexpected_acknowledgement")
-        if not row["local"] and not self._outstanding(row):
-            self.location(row).unlink(missing_ok=True)
+            prior = self.db.execute(
+                """SELECT v.* FROM versions v JOIN legacy_links l ON v.version=l.original
+                   JOIN deliveries d USING(version)
+                   WHERE l.current=? AND d.destination=? AND d.status='pending'""",
+                (row["version"], destination),
+            ).fetchone()
+            if prior:
+                self.db.execute(
+                    "UPDATE deliveries SET status=?,updated=? WHERE version=? AND destination=?",
+                    (status, time.time_ns(), prior["version"], destination),
+                )
+            self.db.execute(
+                "DELETE FROM delivery_holds WHERE destination=? AND version IN (?,?)",
+                (destination, row["version"], prior["version"] if prior else None),
+            )
+            release = [
+                r
+                for r in (prior, row)
+                if r is not None and not r["local"] and not self._outstanding(r)
+            ]
+        for released in release:
+            self._release(released)

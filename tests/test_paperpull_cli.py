@@ -65,7 +65,9 @@ def test_paperpull_commands(tmp_path, capsys):
 
     assert len(call("list")["providers"]) == 125
     opts = ["--root", source, "--all"]
-    assert call("doctor", *opts)["sources"][0]["selectors"]
+    doctor = call("doctor", *opts)["sources"][0]
+    assert doctor["selectors"] == []
+    assert doctor["counts"]["no_account_proof"] == 1
     assert (
         call("import", *opts, "--archive", out, "--dry-run")["counts"]["eligible"] == 1
     )

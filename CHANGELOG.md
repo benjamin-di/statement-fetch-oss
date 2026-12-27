@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.0.0] - 2026-12-27
+
+### Changed
+
+- **Breaking:** Use accounts-library 6.0 or later for new archive deliveries. Configure a persistent source, retain the original source identifier across renames and resolve ambiguous history before retrying held deliveries.
+- **Breaking:** Upgrade the private archive journal on the first write. Read PaperPull command results as JSON schema version 2. Read native provider manifests as before.
+- Limit pilots and resumes to five upstream items by default. Choose one through five with `--budget` or explicitly use `--all`. Require a qualified upstream installation for external execution.
+
+### Added
+
+- Assess recovery with `paperpull verify --rebuild --dry-run`. Recover independent receipt batches and report untracked originals.
+- Resume verification with `--limit` and inspect separate custody, delivery and scan outcomes with `paperpull status --json`.
+- Check the compatibility register against a trusted PaperPull checkout and use verified account evidence for eligible IBKR statements.
+
+### Upgrade
+
+- Action required: Stop 2.40 and 2.41 writers, back up the entire private archive while quiesced and verify a separate restored copy. Upgrade the receiver first. Compare offline inventories before enabling uploads. Earlier native-only users have no archive journal to migrate.
+- Rollback: Incompatible for upgraded archive journals. Restore a matched pre-upgrade backup only before new writes. After deliveries or deletions, preserve the journal, originals and receipts and recover forward. Native manifests and the stateless login service remain compatible with 2.41.0.
+
 ## [2.41.0] - 2026-12-27
 
 ### Added

@@ -117,6 +117,22 @@ cover 101 document, four account-aware and 14 receipt implementations. Six
 additional declarations are discovery-only shells. Upstream test maturity and
 live collection are separate from archive compatibility.
 
+`paperpull list --json` reports the upstream revision and the archive and
+execution qualifications separately. The register is tied to upstream commit
+`git:84572e30ab228e8557b33b639dd50b33045d2e1e`. An external launch checks the
+selected app and shared core against that register. A mismatch disables
+execution. You can still import existing archives offline. This check does
+not establish that an installation is trustworthy.
+
+From the source tree, use `uv run python qualification/check.py /path/to/paperpull`
+to check for drift. To reproduce the evidence, add `--record` using a pristine,
+trusted checkout of the pinned revision. This runs the upstream storage
+writers in separate processes with synthetic originals and checks discovery,
+acquisition, replay and verification. It also runs the three qualified
+providers' selection commands against synthetic lists without signing in.
+The test covers file compatibility and selection limits. It cannot prove
+that a live portal still works or that a listing is complete.
+
 ```bash
 statement-fetch paperpull list
 statement-fetch paperpull list --root ./historical
@@ -155,18 +171,47 @@ the corresponding profile may read and send. Mount a NAS archive locally and
 map its previous absolute path to a permitted folder. Relative paths start at
 the index directory. Links, ambiguous paths and traversal are rejected.
 
-For accounts-library 5.1 or later, set `STATEMENT_FETCH_AL_URL` to its HTTPS
+Delivery requires a configured source. Keep its ID and profile stable. Before
+renaming either, copy the opaque source ID printed by `paperpull list` into
+`persistent_id` in the original source block. Preserve that value across moves.
+Never reuse it for another installation. An account nickname is display evidence
+and can change independently of a statement's identity.
+
+For accounts-library 6.0 or later, set `STATEMENT_FETCH_AL_URL` to its HTTPS
 ingestion address, `STATEMENT_FETCH_AL_TOKEN` to the person-bound token,
 `STATEMENT_FETCH_PERSON` to the actor and `STATEMENT_FETCH_AL_LEDGER` to the
 target ledger (default `financial`). Keep secrets out of the TOML and command
-line. The doctor command prints exact opaque routing selectors. Unmapped
-deliveries go to private review. No archive action marks portal coverage.
+line. The doctor command prints an opaque v2 routing selector only for
+a verified IBKR Activity Statement. The CSV must identify the matching
+completed progress entry by document key. Its full account ID and both
+account labels must agree with a unique labelled account on the first PDF
+page. The receiver independently checks the original PDF and the actor's
+current mapping. Missing, conflicting or masked account evidence cannot
+authorize automatic filing. Files without verified account evidence go to
+private review. No archive action marks portal coverage.
 
 ```bash
 statement-fetch paperpull import --config sources.toml --all --upload
 statement-fetch paperpull reconcile --config sources.toml --all --limit 100 --json
 statement-fetch paperpull status --json
 ```
+
+Upgrade the receiver first. Pause old writers and back up the entire private
+archive with its pending PDFs before switching clients. The first write saves
+a checked v1 database backup and atomically upgrades the active journal. Use
+the new reader for status and verification. The old reader cannot interpret it.
+The backup of the database alone cannot restore local files. Before new writes,
+restore only a complete matched backup. After new deliveries, repair forward
+to preserve subsequent deletions, receipts and pending files.
+
+Before sending a PDF, the client queries the authenticated archive v2 receipt
+endpoint. It can recover a lost acknowledgement even after a route changes.
+An old server or ambiguous historical match leaves the snapshot pending.
+There is no fallback to older upload protocols. Reconcile an unresolved legacy
+request from the original source. Keep unknown or conflicting versions for
+manual investigation. Automatic runs leave conflicted deliveries on hold.
+After resolving a conflict, use `reconcile --source <id> --retry-held`. This
+rechecks the receiver and retains any continuing hold. Never recreate a purged document by changing a label.
 
 Direct upload retains pending snapshots until a matching acknowledgement or
 suppression. Add `--archive` to keep permanent copies too. The journal lives in
@@ -184,11 +229,40 @@ limits expensive acquisitions and delivery attempts per source. Exit 4 means
 partial results. Review the reason codes and retry after resolving them.
 Exit 2 indicates invalid configuration or usage. Cancellation returns 130.
 Preview validates inputs without contacting the server or persisting state.
-Use `--full` to recheck upstream bytes even when file metadata matches.
-Verification checks local originals and pending copies offline. To recover a
-lost journal for retained originals, use `verify --rebuild --all` with the same
-source configuration and archive. Restore the backup for direct-only pending
-work. Reimport with the same scope to reconcile uncertain remote acceptance.
+Use `reconcile --full --limit 100` to recheck upstream bytes even when file
+metadata matches. Use `verify --limit 100` to check retained originals and
+pending copies offline. Both resume an interrupted pass in the same private
+journal. A pass compares the inventory again at completion and queues new
+and changed items. Repeat the same command when `work_limit` is reported.
+The private queue temporarily holds the source references needed to resume.
+Keep the journal and its backups private. Recovery assessment and rebuild
+always inspect all receipt batches.
+
+PaperPull commands emit JSON schema version 2. Use `status --json` to check
+each source's attempts, last success, local custody and delivery destinations.
+A successful scan cannot clear an outstanding local integrity failure. Run
+verification again after restoring a damaged original. Source and destination
+identifiers are opaque. Archive success never establishes portal coverage.
+Verification inventories physical PDFs, journal records and immutable receipt
+batches independently. After stopping writers, preserve the complete archive.
+Assess recovery before making changes.
+
+```bash
+statement-fetch paperpull verify --archive ./originals --rebuild --dry-run --json
+statement-fetch paperpull verify --archive ./originals --rebuild --json
+statement-fetch paperpull verify --archive ./originals --json
+```
+
+The preview does not create a journal or repair files. Version 2 batches
+carry the source, provider, identity, digest, validation policy and evidence.
+For version 1 receipts without provider information, supply the original
+`--config` with the same source IDs. No upstream index is needed. Recovery
+validates each surviving copy independently. Exit 4 means unresolved
+evidence remains, even if other records were recovered. Preserve orphan
+PDFs and interrupted snapshots. Restore a matching backup for missing
+receipts, direct-only pending work or a damaged journal. Local receipts
+cannot restore remote acknowledgements. Reimport with the same scope to
+reconcile uncertain remote acceptance.
 
 The importer preserves prior versions and never deletes an original because a
 row disappeared. Encrypted PDFs remain restricted. The local limit is 64 MiB
@@ -231,7 +305,10 @@ unset STATEMENT_FETCH_PAPERPULL_EXECUTE
 ```
 
 Omit the profile only when one configured source matches. The default is a
-pilot. **`--all` confirms a full download for the selected profile** and passes
+pilot. Pilot and resume default to five documents or orders. A smaller
+configured pilot count is respected. Use `--budget 1` through `--budget 5`
+to set an explicit collection limit. A zero or oversized configured pilot
+count stops the launch. **`--all` confirms a full download for the selected profile** and passes
 PaperPull's confirmation flag. The archive `--limit` bounds reconciliation
 work only. A pilot may still reconcile older files in that profile. Preview
 checks the launch plan without running the app, writing state or testing login.
@@ -250,8 +327,13 @@ were saved. Cancellation returns 130 after reconciling available files. After
 a forced shutdown use `paperpull reconcile` with the same config and journal
 before deciding whether to resume. Archive acceptance never updates portal
 coverage. The JSON `execution` object reports provider status separately from
-archive `counts` and `reasons`.
+archive `counts` and `reasons`. A completed batch can still have unknown
+listing completeness and remaining work. Preview reports the collection
+budget, archive limit and saved delivery scope. Concurrent launches sharing
+output trees, browser profiles or a configured browser endpoint are refused.
+Only a private snapshot of the validated configuration is passed to the app.
 
 PaperPull is an independent project distributed under its own license.
-This integration uses its name for compatibility. It does not bundle, install,
-update or import PaperPull code.
+The archive reader does not import provider code. Only the optional external
+runner and the developer qualification command execute separately supplied
+PaperPull code. Neither installs or updates PaperPull.

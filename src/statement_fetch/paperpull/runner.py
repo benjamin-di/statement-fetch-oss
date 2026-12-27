@@ -4,18 +4,25 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
+import sqlite3
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager
 import threading
 from pathlib import Path
 from typing import Any
 
-from ..archives.acquisition import key
+from .._staging import open_private_exclusive
+from ..archives.files import read_file
+from ..archives.acquisition import key, source_key
 from ..archives.delivery import Destination
 from ..archives.journal import exclusive_lock, private_directory
 from ..archives.models import ArchiveSource
 from ..archives.reconciliation import Report, check_root, reconcile
 from .adapter import scan
-from .launch import plan
+from .launch import Launch, prepare_launch
+from .qualification import require_execution
 from .supervisor import execute
 
 _REQUIRED = ("failed", "manual_review", "validation_failures", "new_files")
@@ -97,6 +104,104 @@ def _collect(
     return None
 
 
+def _resources(paths: tuple[Path, ...], port: int) -> dict[str, list[str]]:
+    exact = {key("port", str(port))} if port else set()
+    ancestors: set[str] = set()
+    for path in paths:
+        canonical = path.resolve()
+        exact.add(key("path", os.path.normcase(str(canonical))))
+        ancestors.update(
+            key("path", os.path.normcase(str(p))) for p in canonical.parents
+        )
+    return {"exact": sorted(exact), "ancestors": sorted(ancestors)}
+
+
+def _claim(locks: Path, resources: dict[str, list[str]]) -> None:
+    # The short registry lock serializes check-and-register. A live process
+    # holds its own lease through collection AND reconciliation. A crashed
+    # process leaves an unlocked lease, so the next opener can clean up.
+    for folder in locks.glob("run-*"):
+        if not re.fullmatch("run-[0-9a-f]{32}", folder.name):
+            continue
+        private_directory(folder)
+        try:
+            with exclusive_lock(folder / "lease"):
+                pass
+        except ValueError as exc:
+            if str(exc) != "source_busy":
+                raise
+            try:
+                other = json.loads(
+                    read_file(folder / "resources", (locks,), 1024 * 1024)
+                )
+                if set(resources["exact"]).intersection(
+                    other["exact"] + other["ancestors"]
+                ) or set(resources["ancestors"]).intersection(other["exact"]):
+                    raise ValueError("source_busy")
+            except (TypeError, KeyError, json.JSONDecodeError, RecursionError):
+                raise ValueError("invalid_run_registry") from None
+            continue
+        for path in folder.iterdir():
+            if path.name in ("lease", "resources") or re.fullmatch(
+                r"config(?:\.[a-zA-Z0-9._-]+)?\.json", path.name
+            ):
+                path.unlink(missing_ok=True)
+        folder.rmdir()
+
+
+@contextmanager
+def _snapshot(locks: Path, launch: Launch) -> Iterator[tuple[str, ...]]:
+    resources = _resources(launch.paths, launch.port)
+    private_directory(locks)
+    with ExitStack() as stack:
+        with exclusive_lock(locks / "registry.lock"):
+            _claim(locks, resources)
+            folder = locks / ("run-" + secrets.token_hex(16))
+            folder.mkdir(mode=0o700)
+            stack.enter_context(exclusive_lock(folder / "lease"))
+            with open_private_exclusive(folder / "resources") as out:
+                out.write(json.dumps(resources).encode())
+        config = folder / Path(launch.argv[-1]).name
+        try:
+            with open_private_exclusive(config) as out:
+                out.write(launch.config)
+            yield (*launch.argv[:-1], str(config))
+        finally:
+            config.unlink(missing_ok=True)
+
+
+def _scope(
+    state: Path, source: ArchiveSource, local: bool, upload: bool
+) -> dict[str, Any]:
+    info = dict(local=local, upload=upload, pending=0)
+    db = state.absolute() / "archive.sqlite3"
+    if not db.exists():
+        return info
+    if db.is_symlink() or not db.is_file() or db.stat().st_nlink != 1:
+        raise ValueError("unsafe_state_file")
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (1, 2):
+            raise ValueError("unknown_journal_version")
+        sid = source_key(source)
+        saved = conn.execute(
+            "SELECT local,destination,provider FROM "
+            + ("sources" if version == 1 else "archive_sources")
+            + " WHERE sid=?",
+            (sid,),
+        ).fetchone()
+        if saved:
+            if saved[2] != source.provider:
+                raise ValueError("source_provider_changed")
+            info.update(local=bool(local or saved[0]), upload=bool(upload or saved[1]))
+            info["pending"] = conn.execute(
+                """SELECT count(*) FROM deliveries JOIN versions USING(version)
+                WHERE sid=? AND status='pending'""",
+                (sid,),
+            ).fetchone()[0]
+    return info
+
+
 def run_external(
     source: ArchiveSource,
     state: Path,
@@ -107,29 +212,66 @@ def run_external(
     destination: Destination | None,
     limit: int,
     info: dict[str, Any],
+    *,
+    budget: int | None = None,
+    upload: bool = False,
 ) -> Report:
     root = os.environ.get("STATEMENT_FETCH_PAPERPULL_HOME")
     if not root:
         raise ValueError("installation_required")
-    argv, app = plan(source, Path(root), mode)
+    launch = prepare_launch(source, Path(root), mode, budget)
+    require_execution(Path(root), source.provider)
+    scope = _scope(state, source, local, upload or destination is not None)
+    info.update(
+        budget=launch.budget,
+        unit="orders" if source.provider == "amazon" else "documents",
+        archive_limit=limit,
+        includes_existing=True,
+        destinations=scope,
+        process="not_started",
+        listing="unknown",
+        remaining=None,
+        reconciliation="not_started",
+        delivery="not_started",
+    )
+    locks = Path.home() / ".local" / "state" / "statement-fetch" / "paperpull-runs"
+    for protected in (locks, state):
+        check_root(protected, source)
+        target = protected.resolve()
+        if any(
+            target.is_relative_to(p) or p.is_relative_to(target) for p in launch.paths
+        ):
+            raise ValueError("state_source_overlap")
     if dry_run:
         info["status"] = "planned"
         return Report()
-    if not local and not destination and not (state / "archive.sqlite3").is_file():
+    if not scope["local"] and not scope["upload"]:
         raise ValueError("destination_required")
-    # Separate journals can point at the same output. Serialize producers for
-    # the whole scan without putting locks in PaperPull's own directories.
-    locks = Path.home() / ".local" / "state" / "statement-fetch" / "paperpull-runs"
-    check_root(locks, source)
-    private_directory(locks)
-    output_id = key("output", os.path.normcase(str(source.index.parent.resolve())))
-    with exclusive_lock(locks / (output_id + ".lock")):
-        return reconcile(
+    with _snapshot(locks, launch) as argv:
+
+        def collect() -> str | None:
+            issue = _collect(argv, launch.app, timeout, info)
+            info["process"] = (
+                "succeeded" if info.get("exit_code") == 0 else info["status"]
+            )
+            counts = info.get("counts", {})
+            if counts.get("list_not_read") or counts.get("part"):
+                info["listing"] = "incomplete"
+            # PaperPull 0.82's successful marker cannot distinguish the last
+            # bounded batch from a full batch with more records still waiting.
+            if not issue:
+                info["status"] = "batch_completed"
+            return issue
+
+        report = reconcile(
             source,
             scan,
             state,
             local=local,
             destination=destination,
             limit=limit,
-            before_scan=lambda: _collect(argv, app, timeout, info),
+            before_scan=collect,
         )
+        info["reconciliation"] = report.reconciliation
+        info["delivery"] = report.delivery
+        return report

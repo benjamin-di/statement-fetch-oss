@@ -44,6 +44,7 @@ class ProgressRecord:
     has_omitted_companions: bool
     expected_companion_count: int | None
     notes: str = ""
+    account_id: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -287,6 +288,7 @@ def _extract_record(
         downloaded_ok=downloaded_ok,
         imported=imported,
         account=_text(raw.get("account")),
+        account_id=_text(raw.get("account_id")),
         purchase_type=_text(raw.get("purchase_type")),
         order_number=_text(raw.get("order_number")),
         purchase_date=_text(raw.get("purchase_date")),

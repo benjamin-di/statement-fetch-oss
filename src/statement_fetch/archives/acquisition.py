@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .._pdf import DEFAULT_MAX_PDF_BYTES, validate_pdf_file
+from .._pdf import DEFAULT_MAX_PDF_BYTES, read_pdf_text, validate_pdf_file
 from .._staging import open_private_exclusive
 from .files import read_file, resolve_file
 from .models import ArchiveSource, DocumentCandidate
@@ -27,7 +28,13 @@ def key(*values: str) -> str:
 
 
 def source_key(source: ArchiveSource) -> str:
-    return key("paperpull-v1", source.id, source.provider, source.profile)
+    # Pin the original opaque source ID in private config before renaming
+    # the installation or its profile. Existing configured IDs remain valid.
+    if source.persistent_id and not re.fullmatch("[a-f0-9]{64}", source.persistent_id):
+        raise ValueError("invalid_persistent_id")
+    return source.persistent_id or key(
+        "paperpull-v1", source.id, source.provider, source.profile
+    )
 
 
 @dataclass(frozen=True)
@@ -41,9 +48,45 @@ class Snapshot:
     restricted: bool
     cleanup: ExitStack = field(default_factory=ExitStack, repr=False, compare=False)
 
+    legacy: str | None = None
+    verified_account: bool = False
+
+    @property
+    def evidence(self) -> str:
+        if self.verified_account:
+            return "verified"
+        return "label" if self.account_ref else "none"
+
     @property
     def version(self) -> str:
         return key("version", self.component_id, self.digest)
+
+
+def _verified_ibkr(source: ArchiveSource, item: DocumentCandidate, path: Path) -> str:
+    # This is an opaque selector, never authorization. The receiver checks
+    # the submitted bytes and the current destination rule independently.
+    claimed = item.reported_account_id
+    if (
+        source.provider != "ibkr"
+        or not item.record
+        or item.component != "primary"
+        or not re.fullmatch(r"D?[UFI][0-9]{6,9}", claimed)
+        or item.account != f"Account {claimed}"
+    ):
+        return ""
+    pages = read_pdf_text(path)
+    if not pages or len(pages[0]) >= 256 * 1024:
+        return ""
+    text = pages[0].replace("\r", "")
+    if (
+        not re.search(r"(?m)^[ \t]*Activity Statement[ \t]*$", text)
+        or set(re.findall(r"\bD?[UFI][0-9]{6,9}\b", text)) != {claimed}
+        or not re.search(
+            r"(?m)^[ \t]*Account(?: ID)?[ \t]*:?[ \t]+" + claimed + r"[ \t]*$", text
+        )
+    ):
+        return ""
+    return key("ibkr-account-v1", source_key(source), claimed)
 
 
 @contextmanager
@@ -62,10 +105,24 @@ def acquire(
     digest = hashlib.sha256(data).hexdigest()
     sid = source_key(source)
     account = key("account", sid, item.account) if item.account else ""
-    record = (
+    old_record = (
         key("record", sid, account, item.record)
         if item.record
         else key("weak", sid, account, digest)
+    )
+    legacy = json.dumps(
+        dict(
+            sid=sid,
+            account_ref=account,
+            record_id=old_record,
+            component_id=key("component", old_record, item.component),
+        ),
+        separators=(",", ":"),
+    )
+    record = (
+        key("record-v2", sid, item.record)
+        if item.record
+        else key("weak-v2", sid, digest)
     )
     component = key("component", record, item.component)
     path = directory / (".snapshot-" + secrets.token_hex(16) + ".pdf")
@@ -90,6 +147,16 @@ def acquire(
             and check.pages != item.pages
         ):
             raise ValueError("page_mismatch")
+        verified = "" if check.restricted else _verified_ibkr(source, item, path)
         yield Snapshot(
-            path, record, component, account, digest, size, check.restricted, cleanup
+            path,
+            record,
+            component,
+            verified or account,
+            digest,
+            size,
+            check.restricted,
+            cleanup,
+            legacy,
+            bool(verified),
         )

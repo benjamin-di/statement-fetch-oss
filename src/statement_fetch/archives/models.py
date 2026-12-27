@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -14,6 +14,7 @@ class ArchiveSource:
     index: Path
     roots: tuple[Path, ...]
     path_maps: tuple[tuple[str, Path], ...] = ()
+    persistent_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,7 @@ class DocumentCandidate:
         "eligible"  # eligible, review, unsupported, unavailable, reference, pending
     )
     reason: str = ""
+    reported_account_id: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)

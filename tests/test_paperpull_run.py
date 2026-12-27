@@ -24,10 +24,15 @@ from pathlib import Path
 assert "STATEMENT_FETCH_AL_TOKEN" not in os.environ
 assert sys.flags.utf8_mode == 1 and sys.stdout.encoding == "utf-8"
 print("Synthetic statement \u5e33\u55ae \u20ac")
-assert sys.argv[2] == "--config"
-config = Path(sys.argv[3])
+assert sys.argv[-2] == "--config"
+config = Path(sys.argv[-1])
+assert config.parent != Path.cwd()
+Path("limits").write_text(json.dumps(sys.argv[2:-2]))
 data = json.loads(config.read_bytes())
 root = Path(data["output_dir"])
+assert root.is_absolute() and Path(data["profile_dir"]).is_absolute()
+if sys.argv[1]=="--pilot":
+    Path("pilot").write_text(str(data.get("pilot_count",data.get("pilot_online"))))
 Path("invocation").write_text(json.dumps([sys.argv[1],config.name]))
 (root / data["index"]).write_bytes(Path("fixture").read_bytes())
 (root / "file.pdf").write_bytes(Path("blank.pdf").read_bytes())
@@ -61,6 +66,13 @@ def checkout(tmp_path, monkeypatch):
     monkeypatch.setenv("STATEMENT_FETCH_AL_TOKEN", "private-sentinel")
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    from statement_fetch.paperpull import qualification
+
+    core = home / "core" / "paperpull_core"
+    core.mkdir(parents=True)
+    (core / "storage.py").write_text("# synthetic core")
+    register_path = tmp_path / "fixture-register.json"
+    monkeypatch.setattr(qualification, "REGISTER", register_path)
     return home
 
 
@@ -71,6 +83,24 @@ def prepare(home, slug="chase", action="ok", profile="primary"):
     app.mkdir(parents=True, exist_ok=True)
     script = slug + ("_receipts.py" if receipt else "_docs.py")
     (app / script).write_text(APP)
+    from statement_fetch.paperpull.qualification import REGISTER, implementation
+
+    data = (
+        json.loads(REGISTER.read_bytes())
+        if REGISTER.exists()
+        else {
+            "version": "0.82.0",
+            "shared": implementation(home / "core" / "paperpull_core"),
+            "providers": {},
+        }
+    )
+    data["providers"][slug] = {
+        "schema": provider.schema,
+        "implementation": implementation(app),
+        "archive": "passed",
+        "execution": "passed",
+    }
+    REGISTER.write_text(json.dumps(data))
     root = home.parent / f"output-{slug}-{profile}"
     root.mkdir(exist_ok=True)
     config = "config.json" if profile == "primary" else "config." + profile + ".json"
@@ -138,7 +168,7 @@ def test_run_qualified_families_and_resume(checkout, capsys, slug):
         not (app / "invocation").exists() and not (checkout.parent / "archive").exists()
     )
     result = run(checkout, capsys, "--profile", "second", "--pilot", slug=slug)
-    assert result["execution"]["status"] == "completed"
+    assert result["execution"]["status"] == "batch_completed"
     assert result["counts"]["new"] == 1
     assert json.loads((app / "invocation").read_text()) == [
         "--pilot",
@@ -206,7 +236,7 @@ def test_primary_aliases_cannot_route_a_single_profile_twice(checkout, capsys):
     with source.open("a") as stream:
         stream.write(
             '[[sources]]\nid="alternate"\ntype="paperpull"\nprovider="chase"\nprofile="default"\n'
-            f'index_root={json.dumps(str(checkout.parent / "synthetic-unused"))}\n'
+            f"index_root={json.dumps(str(checkout.parent / 'synthetic-unused'))}\n"
         )
     result = run(checkout, capsys, "--profile", "primary", rc=2)
     assert "conflicting_profile_alias" in result["reasons"]
@@ -227,6 +257,8 @@ def test_cancel_recovers_published_files_and_excludes_another_journal(checkout, 
         [
             sys.executable,
             "-c",
+            "from pathlib import Path; from statement_fetch.paperpull import qualification; "
+            f"qualification.REGISTER=Path({str(checkout.parent / 'fixture-register.json')!r}); "
             "from statement_fetch.cli import main; raise SystemExit(main())",
             "paperpull",
             "run",
@@ -263,3 +295,136 @@ def test_cancel_recovers_published_files_and_excludes_another_journal(checkout, 
     assert result["counts"]["new"] == 1
     assert result["execution"]["status"] == "cancelled"
     assert len(list(storage.glob("*/*.pdf"))) == 1
+
+
+@pytest.mark.parametrize(
+    "slug,flag",
+    [("chase", "--max-docs"), ("schwab", "--max-docs"), ("amazon", "--max-purchases")],
+)
+def test_bounded_resume_does_not_claim_listing_exhaustion(checkout, capsys, slug, flag):
+    app = prepare(checkout, slug)
+    before = (app / "config.json").read_bytes()
+    result = run(checkout, capsys, "--resume", slug=slug)
+    info = result["execution"]
+    assert info["budget"] == 5
+    assert info["listing"] == "unknown" and info["remaining"] is None
+    assert info["process"] == "succeeded" and info["reconciliation"] == "complete"
+    assert info["delivery"] == "local_only"
+    assert (app / "config.json").read_bytes() == before
+    assert not list((checkout.parent / ".local").rglob("config.json"))
+    assert json.loads((app / "limits").read_text()) == [flag, "5"]
+
+
+def test_invalid_budget_never_runs(checkout, capsys):
+    app = prepare(checkout)
+    config = app / "config.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "pilot_count": 0}))
+    run(checkout, capsys, rc=2)
+    assert not (app / "invocation").exists()
+
+
+@pytest.mark.parametrize("bad", [True, False, 0, -1, 6, "5", None, 1.5])
+def test_bad_pilot_settings_fail_before_writes(checkout, capsys, bad):
+    app = prepare(checkout, "amazon")
+    path = app / "config.json"
+    path.write_text(json.dumps({**json.loads(path.read_bytes()), "pilot_online": bad}))
+    assert (
+        "invalid_pilot_budget" in run(checkout, capsys, slug="amazon", rc=2)["reasons"]
+    )
+    assert not (checkout.parent / "archive").exists()
+    assert not (app / "invocation").exists()
+
+
+def test_pilot_snapshot_and_preview_are_scoped_and_private(checkout, capsys):
+    app = prepare(checkout)
+    path = app / "config.json"
+    path.write_text(json.dumps({**json.loads(path.read_bytes()), "pilot_count": 3}))
+    before = path.read_bytes()
+    plan = run(checkout, capsys, "--dry-run", "--upload", "--limit", "12")["execution"]
+    assert (
+        plan["budget"] == 3
+        and plan["archive_limit"] == 12
+        and plan["includes_existing"]
+    )
+    assert plan["destinations"] == dict(local=True, upload=True, pending=0)
+    assert not (checkout.parent / ".local").exists()
+    result = run(checkout, capsys, "--budget", "2")
+    assert result["execution"]["budget"] == 2 and (app / "pilot").read_text() == "2"
+    assert path.read_bytes() == before
+    assert (
+        "invalid_budget"
+        in run(checkout, capsys, "--budget", "2", "--all", rc=2)["reasons"]
+    )
+    db = checkout.parent / "archive" / "archive.sqlite3"
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE archive_sources SET destination='opaque'")
+        conn.execute(
+            "INSERT INTO deliveries SELECT version,'opaque','pending',1 FROM versions"
+        )
+    before = db.read_bytes()
+    assert run(checkout, capsys, "--dry-run")["execution"]["destinations"] == dict(
+        local=True, upload=True, pending=1
+    )
+    assert db.read_bytes() == before
+
+
+def test_shared_resource_locks_and_interrupted_snapshot_cleanup(checkout):
+    from dataclasses import replace
+    from statement_fetch.paperpull.discovery import load_sources
+    from statement_fetch.paperpull.launch import prepare_launch
+    from statement_fetch.paperpull.runner import _snapshot
+
+    app = prepare(checkout)
+    (src,) = load_sources(checkout.parent / "sources.toml")
+    cfg = app / "config.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                **json.loads(cfg.read_bytes()),
+                "cdp_url": "http://localhost:9987",
+                "account_documents_dirs": {"demo": str(src.roots[0] / "sub")},
+            }
+        )
+    )
+    launch = prepare_launch(src, checkout, "pilot")
+    assert src.roots[0] / "sub" in launch.paths and launch.port == 9987
+    locks = checkout.parent / "locks"
+    with _snapshot(locks, launch):
+        for paths, port in [
+            ((app / "other",), 9987),
+            ((src.roots[0] / "nested",), 0),
+            ((src.roots[0].parent,), 0),
+            ((app / "chase-browser-profile",), 0),
+        ]:
+            with (
+                pytest.raises(ValueError, match="source_busy"),
+                _snapshot(locks, replace(launch, paths=paths, port=port)),
+            ):
+                pytest.fail("overlapping resource")
+        with _snapshot(locks, replace(launch, paths=(app / "other",), port=9986)):
+            pass
+    stale = locks / ("run-" + "a" * 32)
+    stale.mkdir(mode=0o700)
+    (stale / "config.json").write_text("synthetic")
+    with _snapshot(locks, launch):
+        assert not stale.exists()
+
+
+def test_change_under_same_version_invalidates_execution(checkout, capsys):
+    app = prepare(checkout)
+    run(checkout, capsys, "--dry-run")
+    (app / "storage.py").write_text("# changed provider logic")
+    result = run(checkout, capsys, rc=2)
+    assert result["reasons"] == {"qualification_stale": 1}
+    assert not (app / "invocation").exists()
+
+
+def test_shared_core_drift_invalidates_execution(checkout, capsys):
+    app = prepare(checkout)
+    (checkout / "core" / "paperpull_core" / "storage.py").write_text(
+        "# same version, new core"
+    )
+    assert run(checkout, capsys, "--dry-run", rc=2)["reasons"] == {
+        "qualification_stale": 1
+    }
+    assert not (app / "invocation").exists()

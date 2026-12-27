@@ -1,0 +1,806 @@
+{
+  "checks": "sha256:2e60a88049c406e6e9150ff6a0e1956aa73792b3d57dfb9154e8008ba35954f7",
+  "providers": {
+    "aafmaa": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:5c3063d266ad9a3617dd4ef35487d98e157cace93a1f7f66dcf0469bd1f8dc2e",
+      "schema": "document"
+    },
+    "adp": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:1441a4594e7ec05c1909c8f3ec0bb18fe66b09cba3bb6194e8bc82cc1b0e02ba",
+      "schema": "document"
+    },
+    "affirm": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:6ff824e61571eccd1022a54232ac8ec611d135e8e932297dd1c3d11e56b19f6f",
+      "schema": "document"
+    },
+    "aliexpress": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:54293b504899f383665e91a2d5d03c3c9a0426b59b1c5c3565920d49e8108b21",
+      "schema": "document"
+    },
+    "ally": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:03df4d6fdf9e0a2fadb83a0f471924803f8a8aa863637a84394624334dced398",
+      "schema": "document"
+    },
+    "alpaca": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:118c9ce328ff683408a8531f08b48be19e7413868db7d70e2c05bdfad86a48ad",
+      "schema": "document"
+    },
+    "amazon": {
+      "archive": "passed",
+      "execution": "passed",
+      "implementation": "sha256:e745a4d17bdc3db0cb6c905573c485200f930ab2584b2e85bc20e942365a1493",
+      "schema": "receipt"
+    },
+    "amazonvisa": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:3b153948f7602e6ed46699841d34ef591046def0c82c00fde41d0c0fc47f55b9",
+      "schema": "document"
+    },
+    "amex": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:a24e1f955e9d5b229f1bb1144155689b6c7c9c0c516a45a2111ae84e901f01c2",
+      "schema": "document"
+    },
+    "amexbanking": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:f5e6cbe51a3ff89e5b459068e56a07bd85b0f227c5375fe7579998c2033e7ae6",
+      "schema": "document"
+    },
+    "amfam": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:2ea6431f21e35daf1899d903b953e3e1e78404d9c6c9c31255b2040853030253",
+      "schema": "document"
+    },
+    "anthem": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:3386820ea6bff89b48d2f77068a8368620723ed8b734e736b800159c34aa1a3d",
+      "schema": "document"
+    },
+    "aok": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:4a7e84bb9c95d1d44bb923b470f839d90e057a5fe2a3c59e96c60c11a568e59d",
+      "schema": "document"
+    },
+    "apple": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:a1cd9186906f7833622353068f7831fb039d9d3dd35fda28012f61a958507d7f",
+      "schema": "receipt"
+    },
+    "applecard": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:391c78bd6d9a3c94e41e3ef92331f5e9aba95890ab31b59eb7816bba75208458",
+      "schema": "document"
+    },
+    "att": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:cd69bfe08a574bff221c0382f32bd5ff5a7db7a5c8f2e3dc5c3e4290fd962b7e",
+      "schema": "document"
+    },
+    "bbva": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:64ae8075560ff604875479aa5a76bba3fd0034dcb6c3ddc0ac8618dd439f40a3",
+      "schema": "document"
+    },
+    "bestbuy": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:80e16a3a4323b5cbc14c80f8fccd3eae8ec49fa7355ebb2e738e821b13f764fc",
+      "schema": "receipt"
+    },
+    "bilt": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:640b45d218f3c3646a0f2883e93a90799e94a797e44a8adeeee6fa9d76a1c000",
+      "schema": "document"
+    },
+    "bofa": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:c1a95ce637ef01468012eac8d46a056e733c7907a9bc5d3f18a8e9b90503a463",
+      "schema": "document"
+    },
+    "bwbank": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:213f7a72d9e33d082877df416cd716de1f00b93204976529e0859b35de603e07",
+      "schema": "document"
+    },
+    "capitalone": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:24e7c3471623d9e549771cb9fd7a476dc0ed4ab109ecf40a9f2fcf0d16efb4f7",
+      "schema": "account"
+    },
+    "cetera": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:4d65df322b153ac96e99406d99eb9613d3eb286f1a8832f49eba973103ddee65",
+      "schema": "document"
+    },
+    "chase": {
+      "archive": "passed",
+      "execution": "passed",
+      "implementation": "sha256:2228f610c7438dd914119dab84cbfa06cfb93e18d05a62c67965fcd86c5516dd",
+      "schema": "document"
+    },
+    "chasebusiness": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:35586847cd6d4e0287e90afa8b3049d7d1d069d40ff61553f6b31fb9f5f867a6",
+      "schema": "document"
+    },
+    "check24": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:0e402a4845930cfe255d1e50b4251a280ff56a420e7644351b25d3aea58f2a37",
+      "schema": "document"
+    },
+    "cibc": {
+      "archive": "discovery_only",
+      "execution": "unqualified",
+      "implementation": "sha256:902c68e2508c831fda1a8fe5ce958ea4a3f03d082cf9e4e0d2bf3042a5e24a1e",
+      "schema": "document"
+    },
+    "citi": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:aced9f60164af54fafd2200c726de97ee9501bcc9b639308a806994b97d83a23",
+      "schema": "document"
+    },
+    "cloudflare": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:40e34cd8c20c256c55c7753e649cc727c38ac7cecae2939fa946b841b19cedd4",
+      "schema": "document"
+    },
+    "coinbase": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:d61bd5d451bb1e90114fcfa73a2f7134bd37d293452de7bdb8d3fd067ccf3514",
+      "schema": "document"
+    },
+    "comdirect": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:b05d84afb6eada040370a875dc652b3bd1f6f76c54760966d78b249c861960e9",
+      "schema": "document"
+    },
+    "consorsbank": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:a82655dee1a65df438c3b4c63bd8845537cd01811669b37fd8307c487dec956c",
+      "schema": "document"
+    },
+    "costco": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:b9fb92ee8cdcce28b2404aeeffb19a849f8ea82ff95c0d55d7b53be4147e3c2d",
+      "schema": "receipt"
+    },
+    "direkt1822": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:57a0d66dd545a2395ab8ee333fd8c02f5ee8d6401d2e6d973f7f0d4dc6d68a62",
+      "schema": "document"
+    },
+    "discoverbank": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:5572c9703e3ec9d46c1028261050cbc53a26d9722798e3e5abae5a592df1ffc7",
+      "schema": "document"
+    },
+    "discovercard": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:3a00200eabcd38724a5cc220cf0b9269d6d73b356d7fd162a0c58992aa57300c",
+      "schema": "document"
+    },
+    "dkb": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:11472628284fd410896ce416a882456751e775f878da936e33f230a559f5f3dd",
+      "schema": "document"
+    },
+    "dominion": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:bef66cebf19dc3e674bd563c86bf706d113475773d5e44190849b8bde2145d73",
+      "schema": "document"
+    },
+    "ebay": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:d3c3462bfab13e1037f0ca49b394792cdf29ad621561d1725caf36331f19b8a1",
+      "schema": "receipt"
+    },
+    "etrade": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:184816a949ddefcc4d698674efe5e5c50083a18825954e9a5b0f2a10caf26af1",
+      "schema": "document"
+    },
+    "ezpassva": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:18f9941dc0a444689954ff08dbc88e8cc7d0c95ceafa7759dca100a27b9bbf7a",
+      "schema": "document"
+    },
+    "fairfaxwater": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:227f92d1c529d0e4c6ec82c36566e2c67c8b24c286b0637dc4d6f903c44d4327",
+      "schema": "document"
+    },
+    "fedex": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:43fb18243e176464f2c3a232634b43363f82c0919e8a6d95aaeca0c2a4303a63",
+      "schema": "document"
+    },
+    "fidelity": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:10ff7241e2ca49424642dc71323828cc2090d03597ee41db8c9a7777917b6ce4",
+      "schema": "document"
+    },
+    "fidelitydirect": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:73f973a79551ec87811bd38c9d0228b9f4fce2bb98f73722842d7c290714067a",
+      "schema": "document"
+    },
+    "firsthorizon": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:445c7744844938f270e1529c0f41828e9a602c04b25c5021e4456909f083761d",
+      "schema": "document"
+    },
+    "gap": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:ae2e1d6fd876e3310623f70cf3aa86fd2f741e19a9a85c8d6b9085d82a081266",
+      "schema": "receipt"
+    },
+    "github": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:2eeb554c56672bd62075636ee46acd8d9be911e27b2a015f9822d889f188c928",
+      "schema": "receipt"
+    },
+    "golden1": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:1f354ebf9c4994bd940ccdaefdccca6affa231a00492183061cdcff06b3cac0d",
+      "schema": "document"
+    },
+    "hanseatic": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:c1dd41a3bc3e4908c2628c1ea8c40edec843173f2767490e910a94b919ad360e",
+      "schema": "document"
+    },
+    "homedepot": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:d5b98e3926c4c5340b1667b9e31de5dfc09ecf2760d645cc1346705f8a73d15c",
+      "schema": "receipt"
+    },
+    "ibkr": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:21ea7e5e56e85524e6e0a35634b711a006ab3c43bfe111ce8ec804dfe8dcacb9",
+      "schema": "account"
+    },
+    "ing": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:16a68d75526e9d4b30a4d97f49b424eeaae49d10cf5d53f87f55cc2195c25437",
+      "schema": "document"
+    },
+    "invest529": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:074c243fa6baa40fffb112f277d43370100eb80b7c84c46f17bdeb1026e1edf3",
+      "schema": "document"
+    },
+    "irs": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:fd4bc70bb222224fb16419c56566b062f626d1a4c48a47a8443aa4cf1c341c3b",
+      "schema": "document"
+    },
+    "kaiser": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:84fe0715af773c43d38044c75fade4503a6077069f4f4ddb63238575f72245f3",
+      "schema": "document"
+    },
+    "kroger": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:5d1bcca47d515b6f49373f45a1612fcdb35104f297f39d54a2ed08724bc162b2",
+      "schema": "receipt"
+    },
+    "lowes": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:b1fe9e7a802ecca137dcdf738ee50afbb04d4c52943f6a01d6a5bdf3570ae46c",
+      "schema": "receipt"
+    },
+    "marcus": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:80aa9d3b001b19e37a79544adb7c0e903c5cfd58ce6fceb53cea656c441a6f6d",
+      "schema": "document"
+    },
+    "marinwater": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:c52f4bfd40362c3165ad7096e74f4ce134954b06b3b98df27eef9c169aaca8f9",
+      "schema": "document"
+    },
+    "mbna": {
+      "archive": "discovery_only",
+      "execution": "unqualified",
+      "implementation": "sha256:ada261ae9642153f0058c33d945b6b667dd0c6b5a69f18ff4cd5fc4c03d36362",
+      "schema": "document"
+    },
+    "meijer": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:3d086f5cbdded5c53d167ddada9e93d65eb967ff16954aea7b7ad31e9f4b2db5",
+      "schema": "receipt"
+    },
+    "mercury": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:68fd7bc946829cc7e17125b20d85ee8edf77728226497a02d7dcbd05037c8633",
+      "schema": "document"
+    },
+    "mtb": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:312c47d4bdd0ac84bd58af864b80602ba79fb172f22cdab68a0b37ffb5e5f1b8",
+      "schema": "document"
+    },
+    "myecp": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:2239b497c2a6fae162d27e506fb6f7259c947c521a79aaf4c8ba16067b608451",
+      "schema": "document"
+    },
+    "mypay": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:387a11e089b12fe13afb53df4ee7522b757d275c48d7f52656c06160c0705fc3",
+      "schema": "document"
+    },
+    "navyfederal": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:7a4424dd466cf9ba89f19e353cb5c158962895a6c04740958fd487d039d1ef13",
+      "schema": "document"
+    },
+    "nelnet": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:415dfb70442898b61241a7d62c33fdfa4274e2caf56b7c72547f918a1c30ce1b",
+      "schema": "document"
+    },
+    "netbenefits": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:f793bb6aaf7ea32a6b3a4e5753180a172c147974788c38ef477ff00bf7547242",
+      "schema": "document"
+    },
+    "newrez": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:9d354ed474207e467651e4e8788c1ae7ae4ac968384d28e0b61c0cb4bb3927c4",
+      "schema": "document"
+    },
+    "norisbank": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:a37b11a60697542a8d4e903b0f29ce7ee44ce7f04fe3d6905347630d3e29cc24",
+      "schema": "document"
+    },
+    "nwnatural": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:b79f613a8a12245c05b53049bd3ed4893a63540584d08b7d48ec36a8f65d6d10",
+      "schema": "document"
+    },
+    "officedepot": {
+      "archive": "discovery_only",
+      "execution": "unqualified",
+      "implementation": "sha256:042de92f271c564f8b60a79f4ac4d7bbccc2770ef9daafed3e68d2a886529b94",
+      "schema": "document"
+    },
+    "optum": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:19c3b38d5bfa85d137f440002025bb98422b1aa2269f91a88bd5719b9b9e1f1c",
+      "schema": "document"
+    },
+    "paylocity": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:974eb26fb40d035a6fb013b8b1a49bf3312c13dab5484503e2308b8e891620e3",
+      "schema": "document"
+    },
+    "paypal": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:1897bbf3008dfbd403ad210e5ce1c27eb6197a9f7fe1da7c616fbc14072e500f",
+      "schema": "document"
+    },
+    "pge": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:9381e250fb64636896f934974108269230460e29052e7529f17aef02fb0c6dca",
+      "schema": "document"
+    },
+    "poppins": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:51e42ebee07054fecf105f6da6563c685a1f446a412f70752b2cae7814a1b712",
+      "schema": "document"
+    },
+    "portlandgeneral": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:0b46e8f4db7b6e08a1741ff6cb37afc0b2b71c837e19f8e4cbe69a1486c783de",
+      "schema": "document"
+    },
+    "progressive": {
+      "archive": "discovery_only",
+      "execution": "unqualified",
+      "implementation": "sha256:960292f5346b8e0b973666bc1a663866b3a391553f42f565f7718bdd4051e520",
+      "schema": "document"
+    },
+    "raisin": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:01b72bab920e518a8794981e2f61ac5e76636caab08a76ed89bc8a61ee5a5a38",
+      "schema": "document"
+    },
+    "redcard": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:f5c370e03f5feb7bb40e055168c7eb4f3903967fa0b6a232713d01db947616cb",
+      "schema": "document"
+    },
+    "renaultbank": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:157fcae6ef7f3868870dbf5fba3abde20d286c121ac72255992f3d5cf925cffb",
+      "schema": "document"
+    },
+    "republicservices": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:e7eac97d028e6cfd109de7e51fc9224d8c62a1f6dfa1157d5938fb8af74640a4",
+      "schema": "document"
+    },
+    "robinhood": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:402fe514b8857530cd7a53b64a8155c65d87a6de094d5987c9f4a04c287ee257",
+      "schema": "document"
+    },
+    "rocketmortgage": {
+      "archive": "discovery_only",
+      "execution": "unqualified",
+      "implementation": "sha256:2d105374ca486a361f490573d98eb7cca2537e8dbf1d22d84290049f0d8d1c99",
+      "schema": "document"
+    },
+    "samsclub": {
+      "archive": "discovery_only",
+      "execution": "unqualified",
+      "implementation": "sha256:4f8b47987cdc4d6ad990c50dce6441c6559d60f6ba95cff6ea49a9ad879c015d",
+      "schema": "document"
+    },
+    "santander": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:7456e9ed58acee9fa62108bf18923318cbdc87bb322b4edd40901aada16fe08e",
+      "schema": "document"
+    },
+    "santanderus": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:2f4c4c5c1735ca888996ab6077b10e2af46c383bd87e7c8e54ea1c5bc99885ee",
+      "schema": "document"
+    },
+    "sba": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:1a4f523d09c448b0a1038364497d3976b37d4fa86b3a39ac39ecf9cee2600994",
+      "schema": "document"
+    },
+    "scalable": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:3e5b4844ad6433cf5679b3672d13e8d9ebd81c5b5a6b68011baafdd9d7874745",
+      "schema": "document"
+    },
+    "schwab": {
+      "archive": "passed",
+      "execution": "passed",
+      "implementation": "sha256:b1c046ac2e7206e4ba81b99a2fb321c1bfdf1e49cfe327f65f8de14fad75ff65",
+      "schema": "account"
+    },
+    "sdge": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:e62a3b61d937a530c258e6ef2211d58b19434c8ddada29afe11aa17adeea2435",
+      "schema": "document"
+    },
+    "shelbycounty": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:29d3ebf18f751909b98173a4fd3791db3c2b88e5ab1003de85fcbab358b82eb8",
+      "schema": "document"
+    },
+    "simmons": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:293320c524ed83cca932a3ab172f73d499b83eb0d37bb193183946c56952c46e",
+      "schema": "document"
+    },
+    "simplisafe": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:0070c3993328bdcc1f78947a7f0a9acba01e0c609d073ffbd35ac07042e7e218",
+      "schema": "document"
+    },
+    "smud": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:5ded1690d9ca4f38febb54ad1d8db9519cd6a11e88f002c7a0794506c60b29d0",
+      "schema": "document"
+    },
+    "sonic": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:3d9cd49846a752cf26d4e95e08e25d81ae797d46895a75bc13d47506a83c9bb5",
+      "schema": "document"
+    },
+    "sparkassepc": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:89cd9949d22f99783b8a394a366639a60430e01a4a3ee1e62e90a5fe54cccf91",
+      "schema": "document"
+    },
+    "spectrum": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:b71981ebb3b4deda81564c724edeb21799b627807074639c8328f218b568a128",
+      "schema": "document"
+    },
+    "starlink": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:53d29049a306bec61d958222a5c68052cfc8753546e164cdfb240dcf2a3efa30",
+      "schema": "document"
+    },
+    "statefarm": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:800ab6c99fd676572a26cc22aeb5f9dfa8af12ab430f102bc502aaa650eed326",
+      "schema": "document"
+    },
+    "strike": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:8eeafb66e9ba0f589f49a7714f12a821bff9d83f067e7d236ed25a58e62b067a",
+      "schema": "document"
+    },
+    "stripe": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:3a0a10a943c3167ee2d44b11e9b4cefb773b61a248f5c528d5c017ccca71c0dd",
+      "schema": "document"
+    },
+    "target": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:0e045a86a97605b35d3f7798467a92a4141686ea12640b3b387afcfa29febc7d",
+      "schema": "receipt"
+    },
+    "tmobile": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:17f754a00a5c5fc760594a9b466c24e854b4b402cfb13db7ef7230bbbb1f20c9",
+      "schema": "document"
+    },
+    "traderepublic": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:d2e4363eeb42192bf0766558a036e7c688ca231b7605734d918fd1a6dc83dada",
+      "schema": "document"
+    },
+    "treasurydirect": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:d02f501c77cd8006a4ac219b771e441524d66ac7e344a53f7f09c6938afc828b",
+      "schema": "document"
+    },
+    "tsp": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:3521cf906302e76719c39e94e0214a4f9a214fa7304f6803e1e0b48aa4c2d6fa",
+      "schema": "document"
+    },
+    "tualatin": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:5213e4a77d60ad805acc427ec5c529c13cf2c22beda2ce37d0afc9209b9afbec",
+      "schema": "document"
+    },
+    "uber": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:8524c7bcdd91f77abcb7cb52bd21a7f879e5966c521a92d1cea0eac2ccb9fcb5",
+      "schema": "receipt"
+    },
+    "ubiquiti": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:86268a88211fb74fd76db0cbaef7ce668f5023635c1c758eb647aa3773250fff",
+      "schema": "document"
+    },
+    "ukg": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:1f7d29a18f189e123b77d881486f75a1d9f23c4bfbf86958bd49f2cf9bc84906",
+      "schema": "document"
+    },
+    "united": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:911e6b5f0728a9e1b049494eccc9028bf2151654a44ed275d7ca1ea35263f6f1",
+      "schema": "document"
+    },
+    "ups": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:fdefe08c0c50a5a87b937d0d45fd97c75862132e84f4f7af9187d75121caeb72",
+      "schema": "document"
+    },
+    "usaa": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:4c66ab8313bfabd6f309140f2540f7ce9bf2d042a6806bf85269106b6736f869",
+      "schema": "document"
+    },
+    "usbank": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:02b0ba6ba10449ae07582562e1433b028c95feaf5e225e0118caf0b733ee8231",
+      "schema": "document"
+    },
+    "vanguard": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:430f49d35674ea917e0e89d976b496c02d69a0a4e5d4fa2b7ada96efec0adf4a",
+      "schema": "account"
+    },
+    "venmo": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:ad35dea0981bdbda8118774bb009ea28117b5708706abb82822fef7e49783b36",
+      "schema": "document"
+    },
+    "verizon": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:fdf3e603744401902552d4b1a3b4a6d74c81fd941537766af27cd3f11d42bcb4",
+      "schema": "document"
+    },
+    "verizonmobile": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:3d89df59f24e895d1a2403d6bdb9e232a377cfd06cf260c133b8178dce4b5414",
+      "schema": "document"
+    },
+    "walmart": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:6ab8c0c946d4591af4e58346d4a4d86b5505e9a6422b26ec628b0ce3442790d9",
+      "schema": "receipt"
+    },
+    "wealthfront": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:17312db1a403a4d85baa84402bdc4abbc4588a8c1c50f94a68090c175524ffa3",
+      "schema": "document"
+    },
+    "wellsfargo": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:b1048a6f93831cd78791043268ca1031f6487ec4e50d09efbe3cd385b1676ebd",
+      "schema": "document"
+    },
+    "ziply": {
+      "archive": "passed",
+      "execution": "unqualified",
+      "implementation": "sha256:f800215254b437ab15cfc430b00593f0259e9c44e9f11eb9ef020e3594bf3d6a",
+      "schema": "document"
+    }
+  },
+  "qualified_at": "2026-12-27T05:12:05.635083+00:00",
+  "revision": "git:84572e30ab228e8557b33b639dd50b33045d2e1e",
+  "selectors": {
+    "amazon": {
+      "all-default": 12,
+      "pilot-1": 1,
+      "pilot-2": 2,
+      "pilot-3": 3,
+      "pilot-4": 4,
+      "pilot-5": 5,
+      "pilot-default": 5,
+      "resume-1": 1,
+      "resume-2": 2,
+      "resume-3": 3,
+      "resume-4": 4,
+      "resume-5": 5,
+      "resume-default": 5
+    },
+    "chase": {
+      "all-default": 12,
+      "pilot-1": 1,
+      "pilot-2": 2,
+      "pilot-3": 3,
+      "pilot-4": 4,
+      "pilot-5": 5,
+      "pilot-default": 5,
+      "resume-1": 1,
+      "resume-2": 2,
+      "resume-3": 3,
+      "resume-4": 4,
+      "resume-5": 5,
+      "resume-default": 5
+    },
+    "schwab": {
+      "all-default": 12,
+      "pilot-1": 1,
+      "pilot-2": 2,
+      "pilot-3": 3,
+      "pilot-4": 4,
+      "pilot-5": 5,
+      "pilot-default": 5,
+      "resume-1": 1,
+      "resume-2": 2,
+      "resume-3": 3,
+      "resume-4": 4,
+      "resume-5": 5,
+      "resume-default": 5
+    }
+  },
+  "shared": "sha256:1ca96e4a344599dc56f51497bd2a7f5cb92240b0c035f8f06d6dbcf02e6693fd",
+  "version": "0.82.0"
+}
