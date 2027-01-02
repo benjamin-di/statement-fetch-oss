@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.0.1] - 2027-01-02
+
+### Fixed
+
+- Recognize Android's system app chooser when Revolut opens a statement PDF. Choose “Just once” when Statement Sink is already selected so the download completes without changing the default viewer.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: Compatible with 3.0.0. Storage and configuration are unchanged.
+
 ## [3.0.0] - 2026-12-27
 
 ### Changed

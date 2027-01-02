@@ -1094,16 +1094,27 @@ class RevolutProvider:
             if pkg in (INTENT_RESOLVER_PACKAGE, "android"):
                 snap = await session.snapshot()
                 for label in _SINK_LABELS:
-                    if label in snap:
+                    # A preferred handler appears only in the title, not as a tappable row.
+                    if pkg == "android" and f'"Open with {label}"' in snap and '"Just once"' in snap:
+                        if stage is not None:
+                            stage.note("revolut.sharesheet", f"pkg={pkg} preferred={label!r} polls={poll_idx + 1}")
+                        await session.tap(_q("text", "Just once"))
+                        return
+                    row = f'"{label}"' if pkg == "android" else label
+                    if row in snap:
                         if stage is not None:
                             stage.note("revolut.sharesheet", f"pkg={pkg} tap={label!r} polls={poll_idx + 1}")
                         await session.tap(_q("text", label))
                         await session.sleep(0.3)
-                        if pkg == "android":
+                        if pkg == "android" and await session.current_package() == "android":
                             snap2 = await session.snapshot()
-                            if "Just once" in snap2:
+                            # A stale prompt can still name another viewer after the tap.
+                            if '"Just once"' in snap2 and ('"Open with ' not in snap2 or f'"Open with {label}"' in snap2):
                                 await session.tap(_q("text", "Just once"))
                         return
+                if pkg == "android":
+                    await session.sleep(0.3)
+                    continue
                 if stage is not None:
                     stage.note("revolut.sharesheet", f"pkg={pkg} fallback_tap={_SINK_LABELS[0]!r} polls={poll_idx + 1}")
                 await session.tap(_q("text", _SINK_LABELS[0]))

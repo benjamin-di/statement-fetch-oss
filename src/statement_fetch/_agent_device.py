@@ -76,9 +76,10 @@ _LOGCAT_SYSTEM_TAGS: tuple[str, ...] = (
 _LOGCAT_MAX_LINES = 400
 _DEBUG_LOGCAT_TIMEOUT_S = 4.0
 _DEBUG_STORAGE_TIMEOUT_S = 2.5
+# Framework activities such as ResolverActivity use the literal package "android".
 _FOCUS_PKG_RE = re.compile(
     r"(?:mCurrentFocus|mFocusedApp|mResumedActivity|topResumedActivity)=.*?"
-    r"([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+)/([A-Za-z0-9_.$]*)"
+    r"\b(android|[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+)/([A-Za-z0-9_.$]*)"
 )
 
 

@@ -2155,3 +2155,36 @@ def test_revolut_open_hub_skips_commodities_empty_marker_with_tabs_structurally(
     )
     assert stage.coverage["commodities-csv"]["exhausted"] is True
     assert stage.coverage["commodities-pdf"]["exhausted"] is True
+
+
+@pytest.mark.parametrize(
+    ("screen", "expected"),
+    [
+        ('@e1 [text] "Open with Statement Sink"\n@e2 [button] "Just once"\n@e3 [button] "Always"',
+         ['text="Just once"']),
+        ('@e1 [text] "Open with Viewer"\n@e2 [button] "Just once"\n@e3 [group] "Statement Sink"',
+         ['text="Statement Sink"']),
+        ('@e1 [text] "Open with Viewer"\n@e2 [button] "Just once"', []),
+        ('@e1 [text] "Open with Statement Sink Plus"\n@e2 [button] "Just once"', []),
+    ],
+    ids=["preferred-sink", "other-preferred", "missing-sink", "similar-name"],
+)
+def test_revolut_android_pdf_resolver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, screen: str, expected: list[str],
+) -> None:
+    # Android VIEW can offer the previous handler in the title instead of a selectable row.
+    taps: list[str] = []
+
+    async def device(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
+        if cmd[0] == "adb":
+            return 0, "mCurrentFocus=Window{abc u0 android/com.android.internal.app.ResolverActivity}", ""
+        if cmd[1] == "snapshot":
+            return 0, screen, ""
+        assert cmd[1] == "click"
+        taps.append(cmd[2])
+        return 0, "", ""
+
+    monkeypatch.setattr(_agent_device, "_run_subprocess_async", device)
+    session = _agent_device.AgentDeviceSession(session_id="test", serial="", download_dir=tmp_path)
+    asyncio.run(revolut.RevolutProvider()._handle_sharesheet_if_present(session, max_polls=1))
+    assert taps == expected
