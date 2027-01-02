@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.0.3] - 2027-01-02
+
+### Fixed
+
+- Require the statement period in Revolut investment PDFs to cover every requested day before recording coverage or deleting the phone copy. Recheck cached PDFs and ignore filename-only hints for this format.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: Compatible with 3.0.2. Downgrading restores the previous month-only investment PDF check.
+
 ## [3.0.2] - 2027-01-02
 
 ### Fixed

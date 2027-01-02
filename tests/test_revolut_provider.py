@@ -224,7 +224,10 @@ class _FakeAndroidSession:
         ext = suffixes[0] if suffixes else ".csv"
         out = self._tmp_path / f"dl-{self.dl_seq}{ext}"
         if ext == ".pdf":
-            out.write_bytes(_VALID_PDF)
+            if self.current_hub == "General Investment":
+                out.write_bytes(make_pdf("Period 01 Nov 2026 - 30 Nov 2026"))
+            else:
+                out.write_bytes(_VALID_PDF)
         elif self._corrupt_csv:
             out.write_text("<html>not csv</html>", encoding="utf-8")
         elif self.current_hub == "Savings":
@@ -2198,7 +2201,10 @@ def test_revolut_android_pdf_resolver(
     assert taps == expected
 
 
-@pytest.mark.parametrize("case", ["concurrent", "ambiguous", "late", "wrong-month", "invalid", "replaced"])
+@pytest.mark.parametrize("case", [
+    "concurrent", "ambiguous", "late", "wrong-month", "invalid", "replaced",
+    "stale", "partial", "late-start", "missing", "unlabelled", "conflicting", "exact", "name-only",
+])
 def test_revolut_statement_sink_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     """Real provider, Android collector and Stage with a synthetic phone at the command boundary."""
     import hashlib
@@ -2213,7 +2219,17 @@ def test_revolut_statement_sink_custody(tmp_path: Path, monkeypatch: pytest.Monk
     other = "/sdcard/Download/Other.pdf"
     another = sink + "101-trading-account-statement.pdf"
     valid = make_pdf("Period 01 Nov 2026 - 30 Nov 2026")
-    contents = {"wrong-month": make_pdf("Period 01 Oct 2026 - 31 Oct 2026"), "invalid": b"not a pdf"}.get(case, valid)
+    contents = {
+        "wrong-month": make_pdf("Period 01 Oct 2026 - 31 Oct 2026"),
+        "invalid": b"not a pdf",
+        "stale": make_pdf("Period 01 Nov 2026 - 08 Nov 2026"),
+        "partial": make_pdf("Period 01 Nov 2026 - 18 Nov 2026"),
+        "late-start": make_pdf("Period 10 Nov 2026 - 30 Nov 2026"),
+        "missing": make_pdf("Unrelated receipt"),
+        "unlabelled": make_pdf("Transactions 01 Nov 2026 - 30 Nov 2026"),
+        "conflicting": _make_text_pdf(["Period 01 Nov 2026 - 30 Nov 2026", "Period 01 Nov 2026 - 08 Nov 2026"]),
+        "exact": _make_text_pdf(["Cover", "Period 09 Nov 2026 - 30 Nov 2026"]),
+    }.get(case, valid)
     unrelated = make_pdf("Unrelated receipt")
     phone = {sink + "old.pdf": unrelated}
     removed: list[tuple[str, bool]] = []
@@ -2262,14 +2278,20 @@ def test_revolut_statement_sink_custody(tmp_path: Path, monkeypatch: pytest.Monk
         session_id="test", serial="", download_dir=tmp_path / "dl", poll_interval=0.02,
         package=target.package, allowed_packages=frozenset(target.expected_packages),
     )
-    req = api.FetchRequest(date(2026, 11, 1), date(2026, 11, 30), artifacts=("invest-pdf",))
+    name = "revolut--personal--rel-all--invest-statement_2026-11-09_to_2026-11-30.pdf"
+    req = api.FetchRequest(
+        date(2026, 11, 9), date(2026, 11, 30), artifacts=("invest-pdf",),
+        existing_keys=(name,) if case == "name-only" else (),
+    )
     asyncio.run(provider.fetch(session, req, stage))
     assert phone[sink + "old.pdf"] == unrelated
-    if case == "concurrent":
+    if case in {"concurrent", "exact", "name-only"}:
         assert pulls == [statement]
-        assert phone[other] == unrelated
+        if case == "concurrent":
+            assert phone[other] == unrelated
         assert removed == [(statement, True)]
-        assert stage.artifacts[0].path.read_bytes() == valid
+        assert stage.artifacts[0].path.read_bytes() == contents
+        assert stage.coverage["invest-pdf"]["verified_intervals"] == [["2026-11-09", "2026-11-30"]]
     else:
         assert not removed
         assert statement in phone
@@ -2278,6 +2300,7 @@ def test_revolut_statement_sink_custody(tmp_path: Path, monkeypatch: pytest.Monk
         else:
             assert stage.errors and not stage.artifacts
             assert not stage.coverage["invest-pdf"]["exhausted"]
+            assert not stage.coverage["invest-pdf"].get("verified_intervals")
         if case in {"ambiguous", "late"}:
             assert phone[another] == unrelated
         if case == "ambiguous":
@@ -2290,3 +2313,32 @@ def test_revolut_sharesheet_requires_statement_sink(tmp_path: Path, other: str) 
     session.pkg = revolut.INTENT_RESOLVER_PACKAGE
     asyncio.run(revolut.RevolutProvider()._handle_sharesheet_if_present(session, max_polls=2))
     assert session.taps == []
+
+
+@pytest.mark.parametrize("end", [8, 30])
+def test_investment_pdf_reuse_requires_period_evidence(tmp_path: Path, end: int) -> None:
+    provider = revolut.RevolutProvider()
+    stage = api.Stage("revolut", tmp_path / "stage", spec=provider.spec, skip_existing=True)
+    cached = stage.root / "revolut--personal--rel-all--invest-statement_2026-11-09_to_2026-11-30.pdf"
+    data = make_pdf(f"Period 01 Nov 2026 - {end:02d} Nov 2026")
+    # A previous version saved these bytes under the requested name with a matching receipt.
+    src = tmp_path / "previous.pdf"
+    src.write_bytes(data)
+    previous = api.Stage("revolut", stage.root, spec=provider.spec)
+    previous.add(
+        src, filename=cached.name, artifact_id="invest-pdf", kind="invest-statement",
+        period="2026-11-09_to_2026-11-30", scope="one",
+        meta={"hub": "General Investment", "rel": "all", "owner": "personal", "scope": "one"},
+    )
+    session = _FakeAndroidSession(tmp_path)
+    req = api.FetchRequest(date(2026, 11, 9), date(2026, 11, 30), artifacts=("invest-pdf",), skip_existing=True)
+    asyncio.run(provider.fetch(session, req, stage))
+    assert cached.read_bytes() == data
+    assert session.dl_seq == 0
+    if end == 8:
+        assert stage.errors and not stage.artifacts
+        assert not stage.coverage["invest-pdf"]["exhausted"]
+        assert not stage.coverage["invest-pdf"].get("verified_intervals")
+    else:
+        assert stage.artifacts[0].path == cached
+        assert stage.coverage["invest-pdf"]["exhausted"]

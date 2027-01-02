@@ -110,12 +110,13 @@ _MONTH_NAME_TO_NUM: dict[str, int] = {
     **{m.lower(): idx + 1 for idx, m in enumerate(_MONTH_FULL)},
     "sept": 9,
 }
+# Invest / Crypto / Commodities: "Period 04 Oct 2026 - 31 Oct 2026"
+_STATEMENT_PERIOD_RE = re.compile(
+    r"\bPeriod\s+(\d{1,2})\s+([A-Za-z]{3,9})\.?\s+(20\d{2})\s*[-–—]\s*(\d{1,2})\s+([A-Za-z]{3,9})\.?\s+(20\d{2})\b",
+    re.IGNORECASE,
+)
 _PDF_PERIOD_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # Invest / Crypto / Commodities: "Period 04 Oct 2026 - 31 Oct 2026"
-    re.compile(
-        r"\bPeriod\s+(\d{1,2})\s+([A-Za-z]{3,9})\.?\s+(20\d{2})\s*[-–—]\s*(\d{1,2})\s+([A-Za-z]{3,9})\.?\s+(20\d{2})\b",
-        re.IGNORECASE,
-    ),
+    _STATEMENT_PERIOD_RE,
     # Personal multi-currency: "from December 1, 2024 to December 31, 2024"
     re.compile(
         r"\bfrom\s+([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(20\d{2})\s+to\s+([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(20\d{2})\b",
@@ -144,6 +145,27 @@ def _try_make_date(year_s: str, month_token: str, day_s: str) -> date | None:
         return date(int(year_s), mo, int(day_s))
     except ValueError:
         return None
+
+
+def _investment_period_error(path: Path, start: date, end: date) -> str | None:
+    """A monthly investment statement must explicitly cover the entire requested slice."""
+    periods = set()
+    for page in read_pdf_text(path, max_pages=3):
+        for match in _STATEMENT_PERIOD_RE.finditer(page):
+            first = _try_make_date(match[3], match[2], match[1])
+            last = _try_make_date(match[6], match[5], match[4])
+            if first is None or last is None or first > last:
+                return "invalid statement period"
+            periods.add((first, last))
+    if not periods:
+        return "missing statement period"
+    if len(periods) != 1:
+        return "conflicting statement periods"
+    first, last = periods.pop()
+    month_end = end.replace(day=calendar.monthrange(end.year, end.month)[1])
+    if not (start.replace(day=1) <= first <= start <= end <= last <= month_end):
+        return f"statement covers {first}..{last}"
+    return None
 
 
 def _extract_revolut_pdf_period(path: Path) -> tuple[date, date] | None:
@@ -1615,12 +1637,20 @@ class RevolutProvider:
                         row_meta["product"] = "current"
                     filename = format_revolut_filename(rel=rel, kind=meta.kind, period=period, ext=meta.fmt)
 
-                    if stage.skip_known_existing(aid, filename):
+                    # Old investment exports can have a correct filename and an incomplete period.
+                    if aid != "invest-pdf" and stage.skip_known_existing(aid, filename):
                         stage.note("revolut.artifact", f"{aid} period={period} status=known_existing")
                         completed_chunks[aid].append((chunk_start, chunk_end))
                         continue
 
                     if req.skip_existing:
+                        cached = stage.root / filename
+                        if aid == "invest-pdf" and not cached.is_symlink() and cached.is_file():
+                            error = _investment_period_error(cached, chunk_start, chunk_end)
+                            if error:
+                                stage.error(f"{aid} {period}: cached PDF: {error}", artifact_id=aid)
+                                failed_aids.add(aid)
+                                continue
                         reused = stage.reuse_existing(
                             filename,
                             artifact_id=aid,
@@ -1770,23 +1800,18 @@ class RevolutProvider:
                         continue
 
                     if not is_annual:
-                        period_mismatch = _check_revolut_file_period(
-                            pulled,
-                            fmt=meta.fmt,
-                            expected_start=chunk_start,
-                            expected_end=chunk_end,
-                        )
-                        if period_mismatch is not None:
+                        if aid == "invest-pdf":
+                            error = _investment_period_error(pulled, chunk_start, chunk_end)
+                        else:
+                            mismatch = _check_revolut_file_period(
+                                pulled, fmt=meta.fmt, expected_start=chunk_start, expected_end=chunk_end,
+                            )
+                            error = f"pulled file covers {mismatch} instead of {period}" if mismatch else None
+                        if error:
                             with contextlib.suppress(OSError):
                                 pulled.unlink(missing_ok=True)
-                            stage.note(
-                                "revolut.period_mismatch",
-                                f"{aid} period={period} actual={period_mismatch}",
-                            )
-                            stage.error(
-                                f"{aid} {period}: pulled file covers {period_mismatch} instead of {period}",
-                                artifact_id=aid,
-                            )
+                            stage.note("revolut.period_mismatch", f"{aid} period={period} {error}")
+                            stage.error(f"{aid} {period}: {error}", artifact_id=aid)
                             failed_aids.add(aid)
                             current_screen = None
                             continue

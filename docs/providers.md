@@ -171,6 +171,8 @@ adb install -r build/statement-sink.apk
 
 Revolut exports PDFs and CSVs through **Statement Sink** (`io.github.statementfetch.sink`). The provider taps **Just once** only when Android names Statement Sink as the selected app. The built-in Android host accepts one new matching file directly under `Download/StatementSink/`. Multiple matches stop that export and leave the files on the phone. After validation and staging, the host verifies the phone copy against the staged SHA-256 digest before deleting it. Failed validation leaves the phone copy in place.
 
+For `invest-pdf`, the first three pages must show an unambiguous `Period` range within the selected month that covers every requested day. A full-month statement can satisfy a shorter request. The provider rechecks cached PDFs and downloads a fresh copy when it has only a filename. Other statement formats retain their existing date checks.
+
 ### Artifacts
 
 | Artifact | Default | Format | Description |
