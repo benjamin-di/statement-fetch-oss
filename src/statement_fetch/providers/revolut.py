@@ -87,7 +87,6 @@ _EMPTY_HUB_MARKERS = (
     "no accounts available",
 )
 
-_SINK_LABELS = ("Statement Sink", "Save to Downloads")
 _FOREIGN_DELIVERY_PACKAGES = frozenset({INTENT_RESOLVER_PACKAGE, "android", STATEMENT_SINK_PACKAGE})
 _MAX_FOREIGN_DISMISS_BACKS = 3
 _DEFAULT_SESSION_BUDGET_S = 1080.0
@@ -225,6 +224,8 @@ _REFUSAL_GEN_FAILED_RE = re.compile(r"(?i)couldn'?t generate your statement")
 _REFUSAL_REASON_TEXT: dict[str, str] = {
     "emailed": "emailed the statement instead of delivering it",
     "generation_failed": "could not generate the statement",
+    "ambiguous_delivery": "delivered multiple matching files to Statement Sink",
+    "delivery_changed": "delivery changed during transfer",
 }
 # Cold/large statements trigger a transient "Link sent to ..." banner while
 # Revolut generates the file in the background (~20 s) and caches it server-side.
@@ -1085,40 +1086,32 @@ class RevolutProvider:
         stage: Stage | None = None,
     ) -> None:
         """Watch for Android ShareSheet (`com.android.intentresolver`) or ResolverActivity (`android`) and tap Statement Sink."""
+        selected_sink = False
         for poll_idx in range(max_polls):
             pkg = await session.current_package()
             if pkg == STATEMENT_SINK_PACKAGE:
                 if stage is not None:
                     stage.note("revolut.sharesheet", f"pkg={pkg} status=direct_sink polls={poll_idx + 1}")
                 return
-            if pkg in (INTENT_RESOLVER_PACKAGE, "android"):
+            if pkg == "android":
+                # The system resolver may still show a different viewer after tapping the row.
+                # Only the exact title confirms the current selection. Never change defaults.
                 snap = await session.snapshot()
-                for label in _SINK_LABELS:
-                    # A preferred handler appears only in the title, not as a tappable row.
-                    if pkg == "android" and f'"Open with {label}"' in snap and '"Just once"' in snap:
-                        if stage is not None:
-                            stage.note("revolut.sharesheet", f"pkg={pkg} preferred={label!r} polls={poll_idx + 1}")
-                        await session.tap(_q("text", "Just once"))
-                        return
-                    row = f'"{label}"' if pkg == "android" else label
-                    if row in snap:
-                        if stage is not None:
-                            stage.note("revolut.sharesheet", f"pkg={pkg} tap={label!r} polls={poll_idx + 1}")
-                        await session.tap(_q("text", label))
-                        await session.sleep(0.3)
-                        if pkg == "android" and await session.current_package() == "android":
-                            snap2 = await session.snapshot()
-                            # A stale prompt can still name another viewer after the tap.
-                            if '"Just once"' in snap2 and ('"Open with ' not in snap2 or f'"Open with {label}"' in snap2):
-                                await session.tap(_q("text", "Just once"))
-                        return
-                if pkg == "android":
-                    await session.sleep(0.3)
-                    continue
-                if stage is not None:
-                    stage.note("revolut.sharesheet", f"pkg={pkg} fallback_tap={_SINK_LABELS[0]!r} polls={poll_idx + 1}")
-                await session.tap(_q("text", _SINK_LABELS[0]))
-                return
+                if '"Open with Statement Sink"' in snap and '[button] "Just once"' in snap:
+                    if stage is not None:
+                        stage.note("revolut.sharesheet", f"pkg={pkg} status=confirmed_sink polls={poll_idx + 1}")
+                    await session.tap(_q("text", "Just once"))
+                    return
+                if not selected_sink and '"Statement Sink"' in snap:
+                    await session.tap(_q("text", "Statement Sink"))
+                    selected_sink = True
+            elif pkg == INTENT_RESOLVER_PACKAGE:
+                snap = await session.snapshot()
+                if '"Statement Sink"' in snap or "Statement Sink" in snap.splitlines():
+                    if stage is not None:
+                        stage.note("revolut.sharesheet", f"pkg={pkg} tap='Statement Sink' polls={poll_idx + 1}")
+                    await session.tap(_q("text", "Statement Sink"))
+                    return
             await session.sleep(0.3)
         if stage is not None:
             stage.note("revolut.sharesheet", f"status=not_seen polls={max_polls}")
@@ -1148,7 +1141,7 @@ class RevolutProvider:
                     _trigger,
                     suffixes=(suffix,),
                     timeout_s=60.0,
-                    cleanup=True,
+                    cleanup=False,
                     refusal_check=_revolut_delivery_refusal,
                 )
             finally:
@@ -1812,6 +1805,10 @@ class RevolutProvider:
                     )
                     if staged.valid:
                         completed_chunks[aid].append((chunk_start, chunk_end))
+                        # Other Android hosts can retain their copies if they lack deferred cleanup.
+                        confirm = getattr(session, "confirm_statement_sink", None)
+                        if confirm is not None:
+                            await confirm(pulled, staged.sha256)
 
         if current_screen is not None:
             with contextlib.suppress(Exception):

@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.0.2] - 2027-01-02
+
+### Fixed
+
+- Collect Revolut exports only from Statement Sink. Confirm the selected viewer before choosing “Just once” and reject ambiguous downloads.
+- Keep phone copies when validation fails. Remove a copy only after its digest matches the staged statement.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: Compatible with 3.0.1. Downgrading restores the previous Android download selection and cleanup behavior.
+
 ## [3.0.1] - 2027-01-02
 
 ### Fixed

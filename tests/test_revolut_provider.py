@@ -372,7 +372,7 @@ def test_revolut_fetch_all_hubs_sharesheet_and_canonical_filenames(tmp_path: Pat
     assert "@e64" not in sess.taps
 
 
-def test_revolut_sharesheet_fallback_and_inactive_hub_skip_and_include_closed(tmp_path: Path) -> None:
+def test_revolut_sharesheet_target_and_inactive_hub_skip_and_include_closed(tmp_path: Path) -> None:
     prov = revolut.RevolutProvider()
     dl_tmp = tmp_path / "dl"
     dl_tmp.mkdir()
@@ -382,7 +382,7 @@ def test_revolut_sharesheet_fallback_and_inactive_hub_skip_and_include_closed(tm
     sess = _FakeAndroidSession(
         dl_tmp,
         active_hubs={"Personal", "Savings"},
-        sink_label="Save to Downloads",
+        sink_label='@e2 [text] "Save to Downloads"\n@e3 [text] "Statement Sink"',
         trigger_sharesheet=True,
     )
     req = api.FetchRequest(
@@ -396,7 +396,8 @@ def test_revolut_sharesheet_fallback_and_inactive_hub_skip_and_include_closed(tm
     asyncio.run(prov.fetch(sess, req, stage))
 
     assert [a.artifact_id for a in stage.artifacts] == ["savings-csv"]
-    assert 'text="Save to Downloads"' in sess.taps
+    assert 'text="Statement Sink"' in sess.taps
+    assert 'text="Save to Downloads"' not in sess.taps
     assert "@e64" in sess.taps
     assert stage.skipped == (
         {"artifact": "crypto-csv", "reason": "empty:hub-not-active"},
@@ -2166,11 +2167,18 @@ def test_revolut_open_hub_skips_commodities_empty_marker_with_tabs_structurally(
          ['text="Statement Sink"']),
         ('@e1 [text] "Open with Viewer"\n@e2 [button] "Just once"', []),
         ('@e1 [text] "Open with Statement Sink Plus"\n@e2 [button] "Just once"', []),
+        ('@e1 [text] "Complete action using Viewer"\n@e2 [button] "Just once"\n@e3 [group] "Statement Sink"',
+         ['text="Statement Sink"']),
+        ('@e2 [button] "Just once"\n@e3 [group] "Statement Sink"', ['text="Statement Sink"']),
+        ('@e1 [text] "Open with Save to Downloads"\n@e2 [button] "Just once"', []),
+        (('@e1 [text] "Open with Viewer"\n@e3 [group] "Statement Sink"',
+          '@e1 [text] "Open with Statement Sink"\n@e2 [button] "Just once"'),
+         ['text="Statement Sink"', 'text="Just once"']),
     ],
-    ids=["preferred-sink", "other-preferred", "missing-sink", "similar-name"],
+    ids=["preferred-sink", "other-preferred", "missing-sink", "similar-name", "other-title", "missing-title", "generic-viewer", "confirmed-after-tap"],
 )
 def test_revolut_android_pdf_resolver(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, screen: str, expected: list[str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, screen: str | tuple[str, str], expected: list[str],
 ) -> None:
     # Android VIEW can offer the previous handler in the title instead of a selectable row.
     taps: list[str] = []
@@ -2179,12 +2187,106 @@ def test_revolut_android_pdf_resolver(
         if cmd[0] == "adb":
             return 0, "mCurrentFocus=Window{abc u0 android/com.android.internal.app.ResolverActivity}", ""
         if cmd[1] == "snapshot":
-            return 0, screen, ""
+            return 0, screen[int(bool(taps))] if isinstance(screen, tuple) else screen, ""
         assert cmd[1] == "click"
         taps.append(cmd[2])
         return 0, "", ""
 
     monkeypatch.setattr(_agent_device, "_run_subprocess_async", device)
     session = _agent_device.AgentDeviceSession(session_id="test", serial="", download_dir=tmp_path)
-    asyncio.run(revolut.RevolutProvider()._handle_sharesheet_if_present(session, max_polls=1))
+    asyncio.run(revolut.RevolutProvider()._handle_sharesheet_if_present(session, max_polls=2))
     assert taps == expected
+
+
+@pytest.mark.parametrize("case", ["concurrent", "ambiguous", "late", "wrong-month", "invalid", "replaced"])
+def test_revolut_statement_sink_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    """Real provider, Android collector and Stage with a synthetic phone at the command boundary."""
+    import hashlib
+    import shlex
+
+    provider = revolut.RevolutProvider()
+    target = provider.spec.target
+    stage = api.Stage("revolut", tmp_path / "stage", spec=provider.spec)
+    ui = _FakeAndroidSession(tmp_path, trigger_sharesheet=False)
+    sink = "/sdcard/Download/StatementSink/"
+    statement = sink + "100-trading-account-statement.pdf"
+    other = "/sdcard/Download/Other.pdf"
+    another = sink + "101-trading-account-statement.pdf"
+    valid = make_pdf("Period 01 Nov 2026 - 30 Nov 2026")
+    contents = {"wrong-month": make_pdf("Period 01 Oct 2026 - 31 Oct 2026"), "invalid": b"not a pdf"}.get(case, valid)
+    unrelated = make_pdf("Unrelated receipt")
+    phone = {sink + "old.pdf": unrelated}
+    removed: list[tuple[str, bool]] = []
+    pulls: list[str] = []
+
+    async def device(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
+        if cmd[0] == "agent-device":
+            if cmd[1] == "snapshot":
+                return 0, await ui.snapshot(), ""
+            if cmd[1] == "click":
+                await ui.tap(cmd[2])
+                if ui.pkg == revolut.STATEMENT_SINK_PACKAGE:
+                    phone[statement] = contents
+                    if case == "concurrent":
+                        phone[other] = unrelated
+                    if case == "ambiguous":
+                        phone[another] = unrelated
+            return 0, "", ""
+        if cmd[1] == "pull":
+            pulls.append(cmd[2])
+            Path(cmd[3]).write_bytes(phone[cmd[2]])
+            if case == "late":
+                phone[another] = unrelated
+            if case == "replaced":
+                phone[statement] = unrelated
+            return 0, "", ""
+        if cmd[2] == "dumpsys":
+            return 0, f"mCurrentFocus=Window{{abc u0 {ui.pkg}/.Main}}", ""
+        args = shlex.split(cmd[2])
+        if "find" in args:
+            folder = args[args.index("find") + 1]
+            sep = "\0" if "-print0" in cmd[2] else "\n"
+            return 0, sep.join(p for p in phone if p.startswith(folder + "/")), ""
+        if args[0] == "stat":
+            return 0, str(len(phone[args[4]])), ""
+        if args[0] == "sha256sum":
+            return 0, hashlib.sha256(phone[args[-1]]).hexdigest() + "  " + args[-1], ""
+        if args[0] == "rm":
+            removed.append((args[-1], any(a.valid and a.path.is_file() for a in stage.artifacts)))
+            phone.pop(args[-1], None)
+            return 0, "", ""
+        raise AssertionError(cmd)
+
+    monkeypatch.setattr(_agent_device, "_run_subprocess_async", device)
+    session = _agent_device.AgentDeviceSession(
+        session_id="test", serial="", download_dir=tmp_path / "dl", poll_interval=0.02,
+        package=target.package, allowed_packages=frozenset(target.expected_packages),
+    )
+    req = api.FetchRequest(date(2026, 11, 1), date(2026, 11, 30), artifacts=("invest-pdf",))
+    asyncio.run(provider.fetch(session, req, stage))
+    assert phone[sink + "old.pdf"] == unrelated
+    if case == "concurrent":
+        assert pulls == [statement]
+        assert phone[other] == unrelated
+        assert removed == [(statement, True)]
+        assert stage.artifacts[0].path.read_bytes() == valid
+    else:
+        assert not removed
+        assert statement in phone
+        if case == "replaced":
+            assert phone[statement] == unrelated
+        else:
+            assert stage.errors and not stage.artifacts
+            assert not stage.coverage["invest-pdf"]["exhausted"]
+        if case in {"ambiguous", "late"}:
+            assert phone[another] == unrelated
+        if case == "ambiguous":
+            assert not pulls
+
+
+@pytest.mark.parametrize("other", ["Save to Downloads", "Statement Sink Plus", "Viewer"])
+def test_revolut_sharesheet_requires_statement_sink(tmp_path: Path, other: str) -> None:
+    session = _FakeAndroidSession(tmp_path, sink_label=other)
+    session.pkg = revolut.INTENT_RESOLVER_PACKAGE
+    asyncio.run(revolut.RevolutProvider()._handle_sharesheet_if_present(session, max_polls=2))
+    assert session.taps == []

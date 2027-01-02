@@ -169,7 +169,7 @@ cd android/statement-sink
 adb install -r build/statement-sink.apk
 ```
 
-When Revolut exports a statement and opens the Android share sheet, the provider selects **Statement Sink** (`io.github.statementfetch.sink`), pulls the file over `adb`, validates it, and deletes the temporary copy on the device.
+Revolut exports PDFs and CSVs through **Statement Sink** (`io.github.statementfetch.sink`). The provider taps **Just once** only when Android names Statement Sink as the selected app. The built-in Android host accepts one new matching file directly under `Download/StatementSink/`. Multiple matches stop that export and leave the files on the phone. After validation and staging, the host verifies the phone copy against the staged SHA-256 digest before deleting it. Failed validation leaves the phone copy in place.
 
 ### Artifacts
 

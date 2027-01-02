@@ -53,8 +53,9 @@ _QUIET_DIAGNOSTIC_CMDS: contextvars.ContextVar[bool] = contextvars.ContextVar(
 
 log = logging.getLogger("statement-fetch.agent-device")
 
+_STATEMENT_SINK_DIR = "/sdcard/Download/StatementSink"
 DEFAULT_PHONE_DOWNLOAD_DIRS: tuple[str, ...] = (
-    "/sdcard/Download/StatementSink",
+    _STATEMENT_SINK_DIR,
     "/sdcard/Download",
     "/sdcard/Documents",
 )
@@ -459,6 +460,8 @@ class AgentDeviceSession:
         self._adb_exe = adb_exe
         self._agent_device_exe = agent_device_exe
         self._phone_download_dirs = tuple(phone_download_dirs) or DEFAULT_PHONE_DOWNLOAD_DIRS
+        self._statement_sink_only = "io.github.statementfetch.sink" in self.allowed_packages
+        self._pending_statement: tuple[Path, str] | None = None
         self._poll_interval = max(0.02, float(poll_interval))
         self._login_poll_interval = max(0.05, float(login_poll_interval))
         self._dl_seq = 0
@@ -1112,20 +1115,53 @@ class AgentDeviceSession:
 
     async def _snapshot_phone_files(self) -> set[str]:
         found: set[str] = set()
-        for folder in self._phone_download_dirs:
+        # Keep the optional debug storage diff independent of collection scope.
+        folders = (_STATEMENT_SINK_DIR,) if self._statement_sink_only else self._phone_download_dirs
+        for folder in folders:
             q_folder = shlex.quote(folder)
+            flags = "-maxdepth 1 -type f -print0" if self._statement_sink_only else "-maxdepth 2 -type f"
             rc, out, err = await _run_subprocess_async(
-                self._adb_cmd("shell", f"if [ -d {q_folder} ]; then find {q_folder} -maxdepth 2 -type f; fi"),
+                self._adb_cmd("shell", f"if [ -d {q_folder} ]; then find {q_folder} {flags}; fi"),
                 timeout_s=15.0,
             )
             if rc != 0:
                 detail = (err or out).strip() or f"exit code {rc}"
                 raise RuntimeError(f"adb snapshot failed for {folder}: {detail}")
-            for line in out.splitlines():
-                p = line.strip()
+            paths = out.split("\0") if self._statement_sink_only else out.splitlines()
+            for line in paths:
+                if self._statement_sink_only and posixpath.dirname(line) != _STATEMENT_SINK_DIR:
+                    continue
+                p = line if self._statement_sink_only else line.strip()
                 if p.startswith("/") and self._is_within_phone_dir(p, folder):
                     found.add(posixpath.normpath(p))
         return found
+
+    async def confirm_statement_sink(self, path: Path, digest: str) -> None:
+        """Remove only the phone copy whose bytes were accepted by the stage."""
+        self._check_input_allowed("confirm_statement_sink")
+        pending, self._pending_statement = self._pending_statement, None
+        if pending is None or pending[0] != path:
+            return
+        remote = shlex.quote(pending[1])
+        try:
+            rc, output, _ = await _run_subprocess_async(
+                self._adb_cmd("shell", f"sha256sum {remote}"), timeout_s=10.0,
+            )
+            if not rc and output.split()[:1] == [digest]:
+                rc, _, _ = await _run_subprocess_async(
+                    self._adb_cmd("shell", f"rm -f -- {remote}"), timeout_s=10.0,
+                )
+                if not rc:
+                    return
+        except (OSError, TimeoutError):
+            pass
+        log.warning("Statement Sink cleanup could not verify or remove the staged phone copy")
+
+    def _sink_candidates(self, paths: set[str], suffixes: tuple[str, ...]) -> set[str]:
+        matches = {p for p in paths if self._is_completed_candidate(p, suffixes)}
+        if len(matches) > 1:
+            raise DownloadRefusedError("ambiguous_delivery")
+        return matches
 
     async def _phone_file_size(self, remote_path: str) -> int:
         rc, out, _err = await _run_subprocess_async(
@@ -1187,6 +1223,7 @@ class AgentDeviceSession:
         refusal_check: Callable[[str], str | None] | None = None,
     ) -> Path:
         self._check_input_allowed("pull_download")
+        self._pending_statement = None
         before = await self._snapshot_phone_files()
         await trigger()
 
@@ -1210,6 +1247,8 @@ class AgentDeviceSession:
         while True:
             current = await self._snapshot_phone_files()
             new_paths = sorted(current - before)
+            if self._statement_sink_only:
+                self._sink_candidates(current - before, suffixes)
             active_candidates: set[str] = set()
             in_progress = False
             for candidate in new_paths:
@@ -1348,7 +1387,13 @@ class AgentDeviceSession:
         )
         if dest.is_file():
             os.chmod(dest, 0o600)
-            if cleanup and chosen_remote not in before:
+            if self._statement_sink_only:
+                # A second export may have appeared while adb was pulling the first.
+                after = await self._snapshot_phone_files()
+                if self._sink_candidates(after - before, suffixes) != {chosen_remote}:
+                    raise DownloadRefusedError("delivery_changed")
+                self._pending_statement = (dest, chosen_remote)
+            elif cleanup and chosen_remote not in before:
                 # Delete ONLY the chosen pulled file after pull succeeds (never pre-existing or unrelated files).
                 if any(self._is_within_phone_dir(chosen_remote, d) for d in self._phone_download_dirs):
                     with contextlib.suppress(Exception):
